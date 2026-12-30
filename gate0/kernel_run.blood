@@ -81,6 +81,41 @@ priv fn run_embed(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.s
     dump(out, len, dir, "out.bin")?
 }
 
+/// Words 4 to 10: weight offset (u64), ggml type, n_in, n_out, row_bytes, n. tokens.bin u32 [n]
+/// -> out.bin f32 [n, n_in]. Same as `run_embed`, but the weights come from DIR/w.bin and the
+/// offset word is ignored: the ops parity tests feed synthetic quantized weights without a GGUF.
+priv fn run_embed_raw(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let t = tensor(w)
+    let n = w[10]
+    let weights = load(g, dir, "w.bin")?
+    let tokens = load(g, dir, "tokens.bin")?
+    let len = n.to_u64() * t.n_in.to_u64() * 4
+    let out = blank(g, len)?
+    let p = bcpp.OpsPipes.open(g, shape(w))?
+    let e = g.begin()?
+    p.enc_embed(e, weights, t, at(tokens), at(out), n)?
+    finish(e)?
+    dump(out, len, dir, "out.bin")?
+}
+
+/// Words 4 to 6: n, n_embd, eps bits. x.bin f32 [n, E] is updated in place, res.bin f32 [n, E] and
+/// w.bin f32 [E] -> out.bin f32 [n, E] and x_out.bin f32 [n, E], x after the residual add.
+priv fn run_add_rms_norm(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let n = w[4]
+    let n_embd = w[5]
+    let len = n.to_u64() * n_embd.to_u64() * 4
+    let x = load(g, dir, "x.bin")?
+    let res = load(g, dir, "res.bin")?
+    let weight = load(g, dir, "w.bin")?
+    let out = blank(g, len)?
+    let p = bcpp.OpsPipes.open(g, shape(w))?
+    let e = g.begin()?
+    p.enc_add_rms_norm(e, at(x), at(res), at(weight), at(out), n, n_embd, std.f32.from_bits(w[6]))?
+    finish(e)?
+    dump(x, len, dir, "x_out.bin")?
+    dump(out, len, dir, "out.bin")?
+}
+
 /// Words 4 to 6: n, n_embd, eps bits. x.bin f32 [n, E], w.bin f32 [E] -> out.bin f32 [n, E].
 priv fn run_rms_norm(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
     let n = w[4]
@@ -96,7 +131,8 @@ priv fn run_rms_norm(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, st
 }
 
 /// Word 4: n. q.bin f32 [n, H, D], inv_freq.bin f32 [D/2], pos.bin u32 [n] -> out.bin f32 [n, H, D].
-priv fn run_rope_q(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+/// `split` rotates pairs (i, i + D/2) instead of the neighbors (2i, 2i + 1).
+priv fn run_rope_q(g: bcpp.Gpu, w: Vec<u32>, dir: str, split: bool) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
     let s = shape(w)
     let n = w[4]
     let len = n.to_u64() * s.heads.to_u64() * s.head_dim.to_u64() * 4
@@ -106,7 +142,12 @@ priv fn run_rope_q(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.
     let out = blank(g, len)?
     let p = bcpp.OpsPipes.open(g, s)?
     let e = g.begin()?
-    p.enc_rope_q(e, s, at(q), at(out), at(inv), at(pos), n)?
+    if split {
+        let ps = bcpp.OpsPipes.split_rope(p)
+        ps.enc_rope_q(e, s, at(q), at(out), at(inv), at(pos), n)?
+    } else {
+        p.enc_rope_q(e, s, at(q), at(out), at(inv), at(pos), n)?
+    }
     finish(e)?
     dump(out, len, dir, "out.bin")?
 }
@@ -114,7 +155,8 @@ priv fn run_rope_q(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.
 /// Words 4 to 8: n, head_stride, cache layer offset in bytes (u64), cache bytes.
 /// k.bin and v.bin f32 [n, G*D], kc.bin and vc.bin half (the starting caches), inv_freq.bin,
 /// pos.bin u32 [n], row_base.bin u32 [n] -> kc_out.bin and vc_out.bin, the whole caches.
-priv fn run_kv_store(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+/// `split` rotates pairs (i, i + D/2) instead of the neighbors (2i, 2i + 1).
+priv fn run_kv_store(g: bcpp.Gpu, w: Vec<u32>, dir: str, split: bool) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
     let s = shape(w)
     let n = w[4]
     let off = wide(w, 6)
@@ -128,7 +170,12 @@ priv fn run_kv_store(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, st
     let base = load(g, dir, "row_base.bin")?
     let p = bcpp.OpsPipes.open(g, s)?
     let e = g.begin()?
-    p.enc_kv_store(e, s, at(k), at(v), bcpp.At { buf: kc, off: off }, bcpp.At { buf: vc, off: off }, at(inv), at(pos), at(base), n, w[5])?
+    if split {
+        let ps = bcpp.OpsPipes.split_rope(p)
+        ps.enc_kv_store(e, s, at(k), at(v), bcpp.At { buf: kc, off: off }, bcpp.At { buf: vc, off: off }, at(inv), at(pos), at(base), n, w[5])?
+    } else {
+        p.enc_kv_store(e, s, at(k), at(v), bcpp.At { buf: kc, off: off }, bcpp.At { buf: vc, off: off }, at(inv), at(pos), at(base), n, w[5])?
+    }
     finish(e)?
     dump(kc, len, dir, "kc_out.bin")?
     dump(vc, len, dir, "vc_out.bin")?
@@ -243,9 +290,13 @@ pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Stdio, std.s
     if w.len() < 4 { fail bcpp.GpuError { message: "$dir/params.bin has ${w.len()} words" } }
     match name {
         "embed_q6_K" => run_embed(g, w, dir)?
+        "embed_raw" => run_embed_raw(g, w, dir)?
         "rms_norm" => run_rms_norm(g, w, dir)?
-        "rope_q" => run_rope_q(g, w, dir)?
-        "kv_store" => run_kv_store(g, w, dir)?
+        "add_rms_norm" => run_add_rms_norm(g, w, dir)?
+        "rope_q" => run_rope_q(g, w, dir, false)?
+        "rope_q_split" => run_rope_q(g, w, dir, true)?
+        "kv_store" => run_kv_store(g, w, dir, false)?
+        "kv_store_split" => run_kv_store(g, w, dir, true)?
         "swiglu" => run_pair(g, w, dir, true)?
         "add" => run_pair(g, w, dir, false)?
         "argmax" => run_argmax(g, w, dir)?

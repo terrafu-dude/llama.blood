@@ -75,3 +75,67 @@ the clean expected behavior. Both build states (fatbin absent/present) compile w
   resolves the default version fine.
 - `hipDeviceTotalMem` works but the bridge uses `hipMemGetInfo` (free+total in one call,
   matching what `bc_device_info` reports).
+
+## T2 — Ops kernel HIP port + tools/build_hip.sh + parity
+
+### What shipped
+
+- `src/kernels/hip/common.cuh` + `src/kernels/hip/ops.cu`: the whole ops group
+  (`embed_{q4_0,q4_K,q6_K,q8_0,f16,bf16}`, `rms_norm`, `add_rms_norm`, `rope_q`,
+  `rope_q_split`, `kv_store`, `kv_store_split`, `swiglu`, `add`, `argmax`) ported with
+  names, argument contracts and dispatch geometries identical to CUDA (verified against
+  the bridge contract table: prefix rows `embed_*`/`rope_q*`/`kv_store*` cover the
+  split variants, whose template parameter is not an argument).
+- `tools/build_hip.sh`: mirrors `tools/build_cuda.sh` —
+  `hipcc --offload-arch=${BC_ARCHS:-gfx1151} -O3 -std=c++17 -Wall -Wextra -Werror
+  -ffp-contract=off --cuda-device-only --hip-link`, then embeds the hsaco as
+  `src/kernels/hip/kernels_fatbin.h` (`bc_kernels_fatbin`, `static const _Alignas(16)`).
+  The ROCm dev image has no `xxd`, so the byte array is emitted by a python3 fallback
+  (trailing comma per row, xxd -i style). Output: 42,176 bytes, `-Werror` clean.
+- `gate0/kernel_run.blood`: added `embed_raw` (synthetic weight rows, no GGUF needed),
+  `add_rms_norm`, and `split` bools to `run_rope_q`/`run_kv_store` (split path via
+  `bcpp.OpsPipes.split_rope`); unknown kernel names now fail with a clean GpuError.
+- `tests/ops_cases.py`: GGUF-free per-kernel parity suite (43 cases) — synthetic
+  fixtures under `tests/fixtures_ops`, driven through the same `gate0_run kernel NAME DIR`
+  runner. References: `tests/ref_numpy.py` (frozen, untouched) for norms/rope,
+  `gguf.quants.dequantize` as the independent decoder for the quantized embeds. The
+  hand-packed Q4_K/Q6_K block layouts are validated against `dequantize` too, so a wrong
+  layout fails loudly instead of passing silently (`gguf.quants.quantize` only supports
+  Q4_0/Q8_0/F16/BF16 — probe 12 — hence the hand packing).
+
+### Port decisions
+
+- **`-ffp-contract=off` is load-bearing.** Default hipcc contracts `a*c - b*s` into
+  `v_fma_f32` (probe 8/9 + disasm), changing rms_norm/argmax/rope rounding vs the CUDA
+  reference, which uses `__f*_rn` intrinsics (no fusion). With the flag off, plain
+  operators match; the port uses plain operators and relies on the flag (documented in
+  ops.cu's rot_pair comment).
+- `__shfl_xor_sync(mask, v, o)` → `__shfl_xor(v, o, 32)`; width-32 reductions verified
+  to compile for gfx1151 (probe 9). HIP `__half` conversions behave like CUDA's.
+- No `__launch_bounds__`/geometry changes anywhere; `common.cuh` param structs keep the
+  same `static_assert` sizes the bridge's contract table declares.
+
+### Parity results (2026-12-30, container, Radeon 8060S / gfx1151)
+
+`tests/ops_cases.py`: **43/43 pass**, exit 0.
+
+- All 6 embeds: max_abs_err **0.0** vs `gguf.quants.dequantize` (Q4_K/Q6_K layouts
+  confirmed by the independent decoder).
+- `rms_norm` (n = 1/7/8/33/512, E=512): ≤ 6.1e-07; `add_rms_norm`: x_out bit-exact,
+  out ≤ 3.7e-07.
+- `rope_q`/`rope_q_split`: **bit-exact** against dtype-preserving float32
+  `ref_numpy.rope`/`rope_split` — the kernels' `np_cos_sin` mirrors NumPy 2.3's f32
+  cos/sin bit-for-bit, as its comment claims.
+- `kv_store`/`kv_store_split`: K and V caches **bit-exact** (32,768 halves each case)
+  with float32 references, as `kernel_cases.py` does. A float64 reference flips 1-ULP
+  halves on cancellation-prone elements (4/32768 at n=33) — the comparison must be
+  f32-in/f32-math, like the kernel.
+- `swiglu`/`add`: ≤ 9.5e-06; `argmax`: exact incl. ties → lower id.
+
+### Dev-env gotchas found while verifying
+
+- The ROCm image has no `python3-venv`/`ensurepip`; pip installs go to the repo with
+  `pip install --target=/work/.pylibs --break-system-packages numpy==2.3.5 gguf==0.19.0`
+  + `PYTHONPATH=/work/.pylibs` (HOME is not writable in the container, so `--user` fails).
+- `git` is not in the image; commits happen on the host.
+- `xxd` is not in the image; `build_hip.sh` falls back to python3 for the byte array.
