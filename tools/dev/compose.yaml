@@ -1,0 +1,24 @@
+# Optional: same environment as tools/dev/run.sh via docker compose.
+#   docker compose -f tools/dev/compose.yaml run --rm dev blood build bcpp.main --release -o blood_cpp
+# run.sh remains the canonical entry point (it also bootstraps checks).
+services:
+  dev:
+    build:
+      context: ..
+      dockerfile: tools/dev/Dockerfile
+    image: llama-blood-dev:latest
+    user: "1000:1000"
+    group_add:
+      - "990" # host `render` group GID (Radeon 8060S device access)
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    environment:
+      HOME: /home/blooddev
+    volumes:
+      - ../..:/work
+      - ${HOME}/.local/opt/blood-0.0.25:/opt/blood:ro
+      - ${HOME}/.cache/blood:/home/blooddev/.cache/blood
+    working_dir: /work
+    stdin_open: true
+    tty: true
