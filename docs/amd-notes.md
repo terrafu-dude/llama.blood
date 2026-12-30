@@ -139,3 +139,51 @@ the clean expected behavior. Both build states (fatbin absent/present) compile w
   + `PYTHONPATH=/work/.pylibs` (HOME is not writable in the container, so `--user` fails).
 - `git` is not in the image; commits happen on the host.
 - `xxd` is not in the image; `build_hip.sh` falls back to python3 for the byte array.
+
+## T3 — the matmul MMA decision (2026-12-30)
+
+**Decision: scalar fallback for all 28 matmul kernels (21 decode + 7 prefill). wmma
+(`v_wmma_16x16x16`) deferred to a follow-up optimization ticket, gated on measurements.**
+
+Rationale:
+
+1. **The audit says so.** docs/amd-strategy.md §2.2/§6 T3: get the scalar fallback working
+   first (correctness), then evaluate wmma. The CUDA `mma.sync.aligned.m16n8k16.f32.f16` PTX
+   (src/kernels/cuda/tensor.cuh:15) has no AMD equivalent; the AMD path (rocWMMA /
+   `v_wmma_16x16x16f32f16f16`) has a different fragment layout, so it is a separate kernel
+   design + validation effort, not a mechanical port.
+2. **Decode is bandwidth-bound on gfx1151, not compute-bound.** Field data (llama.cpp #34688:
+   8060S HIP ~2.1x prompt, Vulkan ~1.5x decode) says tensor cores mainly pay off in prefill.
+   The scalar port unblocks the whole engine test suite (the 54 GpuError failures from T2's run)
+   immediately; wmma would only optimize the prefill slice later.
+3. **bf16 risk avoidance.** The scalar path dequantizes with integer ops + f16→f32 conversion
+   only (T2 `decode8` in common.cuh) — no bf16 arithmetic instructions anywhere, so the ROCm
+   nightly bf16 bug class (audit §3a, ROCm #6034) cannot bite. T2 already proved
+   embed_f16/embed_bf16 bit-exact on the 8060S with this approach.
+4. **Numerics.** CUDA rounds weights and X to half before the f32 MMA accumulate (a tensor-core
+   requirement, not a numerical goal). The scalar port keeps T2's float dequant scales, reads X
+   as float, accumulates in float — strictly closer to the NumPy reference the parity suite uses
+   (1e-3). Divergence from CUDA bit patterns is expected and accepted; parity is measured against
+   tests/ref_numpy.py, and no CUDA machine exists for per-kernel expected outputs (tests/expected/
+   holds end-to-end token outputs, which T5 will re-verify on hardware).
+5. **Determinism.** Every (row, col) output uses a fixed decomposition: 8 partial sums, partial s
+   over 32-weight blocks b ≡ s (mod 8) in ascending block order, final sum over s in ascending
+   order. So r1/r8/r16 are bit-identical for every n_in — stronger than CUDA, which only
+   guarantees that for ≤256-thread kernels (q4_0/q4_1 r8-512 diverges there; SUMS=16 in
+   tensor.cuh). No cross-wave shuffles anywhere; reductions go through shared memory, so there is
+   no wave64-width sensitivity.
+
+**Layout verification (pre-kernel gate).** gguf-py 0.19.0 `quants.py` (read from
+.pylibs/gguf/quants.py) confirms the spec byte layout for Q4_0/Q4_1: block byte j (0..15) =
+low nibble of weight j, high nibble of weight j+16 (`quantize_blocks`: `qs[...,0,:] |
+qs[...,1,:] << 4` after reshape (2,16)). T2's `decode8` implements exactly this (4 threads ×
+8 contiguous weights per 32-block) and was validated at 0.0 error against
+`gguf.quants.dequantize` for q4_0/q4_K/q6_K/q8_0/f16/bf16 embeds. Q4_1 has no T2 embed
+coverage — the T3 parity suite validates it explicitly (hand-pack per spec → round-trip
+through `dequantize` → kernel parity).
+
+**Prefill geometry note.** The contract's prefill block is 256 threads over a 64×64 output tile
+(CUDA: 8 warps of 32×16, mma). The scalar port keeps the same tile and thread count but maps
+thread t → (col = t % 64, row group = t / 64, 16 rows each), one thread per output (no mma, no
+cross-thread reduction), X staged to shared memory per 128-input run exactly like the CUDA
+kernel (same zero-padding semantics for tail rows/inputs).
