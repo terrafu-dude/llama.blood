@@ -205,6 +205,16 @@ kernels exercised. r1/r8/r16 bit-identity confirmed on device for every type (th
 and the kernel never executes a bf16 arithmetic instruction (dequant = integer ops + f16→f32),
 so the ROCm nightly bf16 bug class cannot bite; the data path is verified empirically anyway.
 
+**Blood test suite: 142 executed, 119 pass / 23 fail (T2 baseline was 88 / 54 — the matmul port
+flipped 31 failures to passes, no regressions).** All 23 residual failures are the *attention*
+group, which is deliberately not in this fatbin (this ticket is matmul-only): engine-level tests
+fail in `AttnPipes.open`, because `open_row_pipes` (graph.blood) opens the attn pipes *before*
+the matmul pipes, and the u32-index assert test fails for the same reason — `Graph.open` throws
+the attn "no HIP kernel" error before it ever reaches the tail-KV-cache check. No matmul-related
+failure: the parity suite drives the engine's exact `MatmulPipes`/`MatmulPrePipes.open` path and
+passes, and `tools/dev/check_fatbin.py` confirms all 28 matmul + 7 ops symbols are in the loaded
+module while the four `attn_*` symbols are absent. The attention port is the next ticket.
+
 **Q6_K fixture finding (probe_q6k_mapping.py).** ops_cases' `pack_q6_k` is a *synthetic*
 packer: random scales + code clipping, and its byte writes use plain assignment where the
 format requires bit-OR (four sub-blocks share each hi byte at bits 2s; s and s+2 share each lo
@@ -222,3 +232,86 @@ so anything the container writes under `/work` (e.g. the generated `kernels_fatb
 directly in the host repo — there is no separate sync step. The blood build cache is shared
 too (`-v "$HOME/.cache/blood:..."`), so host and container builds reuse the same objects. Only
 `/tmp` is container-local and ephemeral; run parity/log capture in a single container session.
+
+## T4 — the attention HIP port + graph-replay correctness (2026-12-31)
+
+### What shipped
+
+- `src/kernels/hip/attn.cu`: the whole attention group — **49 kernels** (16 `attn_prefix_b{1,8}_r{2,3,4,8}_d{64,128}`
+  + 24 `attn_tail_b{1,8,16}_r{2,3,4,8}_d{64,128}` + 8 `attn_prefill_r{2,3,4,8}_d{64,128}` + `attn_merge`),
+  names, argument contracts, grids and block sizes identical to CUDA (`TAIL_THREADS` 128,
+  `__launch_bounds__(D)` elsewhere — verified against the CUDA file line by line).
+- **Scalar f32 rewrite, no tensor cores** (ticket constraint + the T3 rationale: CUDA's `mma.sync`
+  PTX has no gfx1151 path). Layout: one warp per query row, round-robin over the M = B*R rows;
+  the 32 lanes split the D dims (`dper` = D/32 = 2 or 4 values per lane); the per-token score is
+  warp-reduced with `warp_sum` (`__shfl_xor`, fixed butterfly order, T2 `common.cuh`). A row's
+  output bits therefore depend only on (row, token range) — never on B, R, or block size — so
+  r1/r8/r16 give identical bits per row, the property the CUDA comments promise and the parity
+  suite asserts. Streaming max/sum rescaling, empty parts as (-inf, 0), causal prefill
+  (`SeenCausal` receives the token index, exactly like CUDA's `seen(r % B)`), normalized prefill
+  output, and `attn_merge` byte-for-byte the CUDA body. Portable subset only: `__half`→f32,
+  `expf`, `float2/float4`; no PTX, no `shfl_sync`.
+- `tools/dev/check_fatbin.py`: +49 attn symbols (77 checked total: 28 matmul + 7 ops + 49 attn,
+  plus the family printouts).
+- `src/graph_tests.blood`: new test **"graph replay: a repeated decode commit is byte-identical
+  to the direct launch"** — the ticket's correctness gate, as an executable test.
+- `tools/dev/t4_run.sh`: verification driver (attn/mm/ops/check/test/greedy steps) for the
+  persistent-container workflow below.
+- Fatbin 531,800 → **689,456 bytes**; `tools/build_hip.sh` unchanged (auto-discovers `*.cu`).
+
+### Graph-replay verdict: correct on gfx1151 — no fallback needed
+
+The audit's risk item (§3a, §7 item 4: "HIP graph replay on gfx1151 can return garbage without
+errors") **does not reproduce** on this stack (ROCm 10.2 container, Radeon 8060S). The bridge
+mechanism: `hip_launch` launches a kernel list directly on first commit and remembers it; the
+next commit of the same list builds a HIP graph and replays it (16 LRU slots, `src/hip_bridge.c`).
+A decode list is constant across steps — tokens/positions/tail_lens are buffer *contents* and
+`AttnParams` is fixed during decode — so decode step 1 runs direct and steps 2..N run through
+the graph. Two independent verifications:
+
+1. **Byte-identity test** (new, in `graph_tests.blood`): the same decode step committed twice —
+   first commit direct, second a graph replay — produces byte-identical logits (all 128,256
+   floats `==`, both finite, same argmax token) on two different graphs (a 1-row list and a
+   2-row list on the 8-row pipeline, i.e. two distinct kernel lists → two direct-vs-graph
+   pairs), plus a 6-step sustained-replay determinism check. Passes.
+2. **Frozen-trace end-to-end**: `tests/check_greedy.py models/l32-1b-q4_0.gguf
+   tests/expected/greedy_1b.json` — **20/20 prompts × 64 tokens match the recorded
+   llama-server (CUDA) trace, 0 tie-path**. `src/main.blood:230-249` drives generation through
+   `Graph.open` + `gr.decode_step`/`decode_step_ex`, so tokens 2..N of every prompt are pure
+   graph replays. A garbage-returning replay would diverge from the frozen trace immediately.
+
+The graph fast path stays enabled; the documented fallback (non-graphed decode launches) is not
+needed. If a future ROCm version reintroduces the garbage-replay bug, the fallback is a
+one-line change in `hip_launch` (skip the `hipGraphBuild`/`hipGraphLaunch` branch).
+
+### Parity + suite results (2026-12-31, container, Radeon 8060S / gfx1151)
+
+- `tests/kernel_cases_attn.py`: **144/144 cases pass**, worst max_abs_err **9.3e-07** — a
+  1000× margin under the 1e-3 gate. All 49 kernels exercised (every prefix/tail/prefill R×D
+  pair + merge, causal and non-causal, pos0 offsets, tail_len edges, empty parts).
+- Regressions: `tests/mm_cases.py` rc=0 (39/39 + bit-identity), `tests/ops_cases.py` rc=0 —
+  T2/T3 intact.
+- `blood test --release`: **143 executed (T3's 142 + the new graph test), 141 pass / 2 fail.**
+  All 21 attention-group failures flipped to passes, including the u32-index assert test (it had
+  been failing on the attn "no HIP kernel" error inside `Graph.open` before reaching its check).
+- **The 2 remaining failures are pre-existing and unrelated to the port**: `llama_blood_server.
+  a long text that comes again gives the same prompt` and `...both APIs build the prompts of
+  Inkling 2 as its template does` fail with the identical `bcpp.GpuError (tag 1)` they already
+  had at T3 (verified against `tools/dev/test_log_t3_final.txt`). Root cause: both need
+  `models/Inkling-2-Mini/tokenizer.json`, a gitignored local fixture (`models/` in .gitignore)
+  that is absent on this machine; both tests are GPU-free (`provide { std.sys.Host }`, prompt
+  construction only). Correction to the T3 handoff's classification: the 23 residual failures
+  were 21 attention-group + these 2 fixture-missing tests, not "22 attn + 1 u32" — the u32 test
+  is attention-group and now passes.
+
+### Dev-env notes
+
+- One persistent container for the whole verification run: same mounts as `tools/dev/run.sh`
+  plus `HOME=/tmp` (so `pip3 install --break-system-packages --user numpy` lands in
+  `/tmp/.local` and the blood cache mounts at `/tmp/.cache/blood`), `PYTHONPATH=/work/.pylibs`
+  for the `gguf` package (`tests/kernel_cases_v2.py` imports it; the image has neither numpy
+  nor gguf). `tools/dev/t4_run.sh <step>` runs the six verification steps inside it.
+- Compile gotcha worth remembering: template parameters that take functor types must be declared
+  in the template header (`template <..., class Seen, class Store>`) — writing `class Seen` only
+  in the parameter list declares an incomplete type per function, and braced-init-list call
+  arguments (`SeenAll{n}`) additionally defeat template deduction (use a named local).
