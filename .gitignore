@@ -2,6 +2,7 @@
 .blood/
 build/
 target/
+.worktrees/
 *.o
 *.a
 *.dylib
@@ -37,4 +38,5 @@ gate0/out/
 verify-output/
 tests/fixtures/
 tests/fixtures_ops/
+tests/fixtures_mm/
 .pylibs/

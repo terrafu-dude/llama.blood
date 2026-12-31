@@ -284,6 +284,40 @@ priv fn run_mm_pre(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.
     dump(out, len, dir, "out.bin")?
 }
 
+/// Words 4 to 10: tensor (see `tensor`), n_rows. The weights come from DIR/w.bin (packed, no
+/// GGUF needed), x.bin f32 [n_rows, n_in] -> out.bin f32 [n_rows, n_out]. Decode side of the
+/// matmul contract: shape.rows (word 0) must equal n_rows, since MatmulPipes is built per row
+/// count. Feeds tests/mm_cases.py.
+priv fn run_mm_dec_raw(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let t = tensor(w)
+    let n = w[10]
+    let weights = load(g, dir, "w.bin")?
+    let x = load(g, dir, "x.bin")?
+    let len = n.to_u64() * t.n_out.to_u64() * 4
+    let out = blank(g, len)?
+    let p = bcpp.MatmulPipes.open(g, shape(w))?
+    let e = g.begin()?
+    p.enc(e, weights, t, at(x), at(out), n)?
+    finish(e)?
+    dump(out, len, dir, "out.bin")?
+}
+
+/// Words 4 to 10: tensor (see `tensor`), n_rows. Same as `mul_mm_pre`, but the weights come
+/// from DIR/w.bin instead of DIR/model.gguf. Feeds tests/mm_cases.py.
+priv fn run_mm_pre_raw(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let t = tensor(w)
+    let n = w[10]
+    let weights = load(g, dir, "w.bin")?
+    let x = load(g, dir, "x.bin")?
+    let len = n.to_u64() * t.n_out.to_u64() * 4
+    let out = blank(g, len)?
+    let p = bcpp.MatmulPrePipes.open(g, shape(w))?
+    let e = g.begin()?
+    p.enc(e, weights, t, at(x), at(out), n)?
+    finish(e)?
+    dump(out, len, dir, "out.bin")?
+}
+
 pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Stdio, std.sys.Fs } fails { bcpp.GpuError } {
     let g = bcpp.Gpu.open()?
     let w = words(g, dir)?
@@ -303,6 +337,8 @@ pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Stdio, std.s
         "attn_tail" => run_attn_tail(g, w, dir)?
         "attn_prefill" => run_attn_prefill(g, w, dir)?
         "mul_mm_pre" => run_mm_pre(g, w, dir)?
+        "mul_mm_pre_raw" => run_mm_pre_raw(g, w, dir)?
+        "mul_mm_dec" => run_mm_dec_raw(g, w, dir)?
         _ => fail bcpp.GpuError { message: "unknown kernel $name" }
     }
     std.sys.Stdio.eprintln("kernel $name ok")

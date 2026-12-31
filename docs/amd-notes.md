@@ -187,3 +187,38 @@ through `dequantize` → kernel parity).
 thread t → (col = t % 64, row group = t / 64, 16 rows each), one thread per output (no mma, no
 cross-thread reduction), X staged to shared memory per 128-input run exactly like the CUDA
 kernel (same zero-padding semantics for tail rows/inputs).
+
+### Verification (2026-12-30, container, Radeon 8060S / gfx1151)
+
+**What shipped.** `src/kernels/hip/matmul.cu` (28 kernels: 21 decode `matmul_dec_{q4_0,q4_1,
+q4_K,q6_K,q8_0,f16,bf16}_r{1,8,16}` + 7 prefill `matmul_pre_*`, names/contracts/geometries
+identical to CUDA), raw runners `run_mm_dec_raw`/`run_mm_pre_raw` in gate0/kernel_run.blood
+(w.bin + x.bin → out.bin, GGUF-free), `tests/mm_cases.py` parity suite, `tools/dev/
+probe_q6k_mapping.py` (layout diagnostic). Fatbin 42,176 → **531,800 bytes**; build_hip.sh
+needed no change (auto-discovers *.cu).
+
+**Parity: 39/39 cases + 21/21 bit-identity assertions pass, worst-case max_abs_err 1.93e-05
+(52× margin under the 1e-3 gate).** Suite: 7 types × 3 row counts decode + q4_0_big +
+bf16_min edge cases + 7 types × tile/tail prefill + q4_0_min/rows512 prefill edges. All 28
+kernels exercised. r1/r8/r16 bit-identity confirmed on device for every type (the fixed
+8-partial-sum decomposition of rationale 5). bf16 (ticket item 3): all 9 bf16 checks pass —
+and the kernel never executes a bf16 arithmetic instruction (dequant = integer ops + f16→f32),
+so the ROCm nightly bf16 bug class cannot bite; the data path is verified empirically anyway.
+
+**Q6_K fixture finding (probe_q6k_mapping.py).** ops_cases' `pack_q6_k` is a *synthetic*
+packer: random scales + code clipping, and its byte writes use plain assignment where the
+format requires bit-OR (four sub-blocks share each hi byte at bits 2s; s and s+2 share each lo
+byte at complementary nibbles) — so its packed bytes dequantize to W ≠ w (max_err 65 on a
+ramp fixture). That is invisible to T2's embed test (kernel == dequantize on identical bytes)
+but it inflates |W| ~100×, pushing float32 matmul noise (1.1e-3) past the absolute tolerance.
+mm_cases.py therefore carries a faithful Q6_K packer (verified: max_err = de/2 = 0.032, the
+exact quantization level, via the probe). The probe also confirms the true dequantize layout:
+lo byte = h*64 + 32*(s&1) + (k%32) holding the code's low 4 bits (nibble s//2); hi byte =
+h*32 + (k%32) holding the top 2 bits at position 2s; scale index = k//16; d = one float16 per
+256-block. common.cuh's Q6_K decoder matches this layout exactly.
+
+**Dev-env note.** `tools/dev/run.sh` bind-mounts the host repo at `/work` (`-v "$REPO:/work"`),
+so anything the container writes under `/work` (e.g. the generated `kernels_fatbin.h`) lands
+directly in the host repo — there is no separate sync step. The blood build cache is shared
+too (`-v "$HOME/.cache/blood:..."`), so host and container builds reuse the same objects. Only
+`/tmp` is container-local and ephemeral; run parity/log capture in a single container session.
