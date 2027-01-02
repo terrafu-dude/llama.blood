@@ -14,6 +14,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -29,18 +30,38 @@ def run(cmd, env_extra=None, timed=False):
     env = dict(os.environ)
     if env_extra:
         env.update(env_extra)
-    if timed:
-        cmd = ["/usr/bin/time", "-l"] + cmd
     t0 = time.perf_counter()
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL)
-    wall = time.perf_counter() - t0
-    if r.returncode != 0:
-        sys.exit(f"FAIL: {' '.join(cmd)} exited {r.returncode}\n{r.stderr[-3000:]}")
     rss = None
     if timed:
-        m = re.search(r"(\d+)\s+maximum resident set size", r.stderr)
-        rss = int(m.group(1)) if m else None
-    return r.stdout, wall, rss
+        # Portable peak-RSS: wait4() rusage (KB on Linux, bytes on macOS).
+        # Drain the pipes on threads first: communicate()/wait() would reap the
+        # child before wait4() can collect its rusage.
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             env=env, stdin=subprocess.DEVNULL)
+        chunks = {"out": [], "err": []}
+
+        def drain(fh, key):
+            chunks[key].append(fh.read())
+
+        t_out = threading.Thread(target=drain, args=(p.stdout, "out"))
+        t_err = threading.Thread(target=drain, args=(p.stderr, "err"))
+        t_out.start()
+        t_err.start()
+        _, status, ru = os.wait4(p.pid, 0)
+        t_out.join()
+        t_err.join()
+        out = "".join(chunks["out"])
+        err = "".join(chunks["err"])
+        wall = time.perf_counter() - t0
+        rc = os.waitstatus_to_exitcode(status)
+        rss = ru.ru_maxrss * 1024 if sys.platform == "linux" else ru.ru_maxrss
+    else:
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL)
+        wall = time.perf_counter() - t0
+        out, err, rc = r.stdout, r.stderr, r.returncode
+    if rc != 0:
+        sys.exit(f"FAIL: {' '.join(cmd)} exited {rc}\n{(err or '')[-3000:]}")
+    return out, wall, rss
 
 
 def jsonl(text):
@@ -170,23 +191,43 @@ def health(model):
 
 
 def binary_sizes():
-    # Count only the @rpath dylibs actually linked by llama-batched-bench (via otool -L).
-    out, _, _ = run(["otool", "-L", f"{BASE}/llama-batched-bench"])
-    dylibs = []
-    seen = set()
-    for line in out.splitlines():
-        m = re.search(r"@rpath/(\S+\.dylib)", line)
-        if not m:
-            continue
-        real = os.path.realpath(os.path.join(BASE, m.group(1)))
-        name = os.path.basename(real)
-        if name not in seen and os.path.exists(real):
-            seen.add(name)
-            dylibs.append(name)
-    dylibs.sort()
-    llama = os.path.getsize(f"{BASE}/llama-batched-bench") + sum(os.path.getsize(f"{BASE}/{f}") for f in dylibs)
+    exe = f"{BASE}/llama-batched-bench"
+    if sys.platform == "darwin":
+        # Count only the @rpath dylibs actually linked by llama-batched-bench (via otool -L).
+        out, _, _ = run(["otool", "-L", exe])
+        libs = []
+        seen = set()
+        for line in out.splitlines():
+            m = re.search(r"@rpath/(\S+\.dylib)", line)
+            if not m:
+                continue
+            real = os.path.realpath(os.path.join(BASE, m.group(1)))
+            name = os.path.basename(real)
+            if name not in seen and os.path.exists(real):
+                seen.add(name)
+                libs.append(name)
+        libs.sort()
+        llama = os.path.getsize(exe) + sum(os.path.getsize(f"{BASE}/{f}") for f in libs)
+    else:
+        # Linux: sum the executable plus its ldd-resolved shared libraries.
+        libs = []
+        seen = set()
+        try:
+            out = subprocess.run(["ldd", exe], capture_output=True, text=True).stdout
+            for line in out.splitlines():
+                m = re.search(r"=>\s+(\S+\.so[\d.]*)", line)
+                if not m:
+                    continue
+                real = os.path.realpath(m.group(1))
+                if real not in seen and os.path.exists(real):
+                    seen.add(real)
+                    libs.append(real)
+        except OSError:
+            pass
+        libs.sort()
+        llama = os.path.getsize(exe) + sum(os.path.getsize(f) for f in libs)
     return {"blood_cpp_bytes": os.path.getsize(BLOOD), "llama_batched_bench_plus_dylibs_bytes": llama,
-            "llama_dylibs_counted": dylibs}
+            "llama_dylibs_counted": [os.path.basename(f) for f in libs]}
 
 
 def machine():
@@ -195,8 +236,31 @@ def machine():
             return subprocess.run(c, capture_output=True, text=True).stdout.strip()
         except OSError:
             return None
-    return {"platform": platform.platform(), "cpu": sh(["sysctl", "-n", "machdep.cpu.brand_string"]),
-            "mem_bytes": sh(["sysctl", "-n", "hw.memsize"]), "power": sh(["pmset", "-g", "batt"]),
+    if sys.platform == "darwin":
+        return {"platform": platform.platform(), "cpu": sh(["sysctl", "-n", "machdep.cpu.brand_string"]),
+                "mem_bytes": sh(["sysctl", "-n", "hw.memsize"]), "power": sh(["pmset", "-g", "batt"]),
+                "python": platform.python_version()}
+    cpu = None
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name") or line.startswith("Model name"):
+                    cpu = line.split(":", 1)[1].strip()
+                    break
+    except OSError:
+        pass
+    mem = None
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal"):
+                    mem = int(line.split()[1]) * 1024
+                    break
+    except OSError:
+        pass
+    return {"platform": platform.platform(), "cpu": cpu, "mem_bytes": mem,
+            "gpu": sh(["rocm-smi", "--showproductname"]) or None,
+            "gpu_lspci": sh(["sh", "-c", "lspci | grep -iE 'vga|display|8060' | head -2"]) or None,
             "python": platform.python_version()}
 
 
@@ -268,13 +332,17 @@ def markdown(summ, sizes, discarded, rounds):
 
 
 def main():
+    global BASE
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--rest", type=float, default=10)
     ap.add_argument("--model", default="models/l32-3b-q4_0.gguf")
+    ap.add_argument("--baseline", default=BASE, help="directory with the llama.cpp baseline binaries")
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
+
+    BASE = a.baseline
 
     if a.quick:
         cfg = {"agent_lens": [1024], "agent16_lens": [], "ntg": 16, "rss_len": None, "single_lens": [512], "single_ntg": 16, "ttft": False}
@@ -322,6 +390,7 @@ def main():
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "machine": machine(),
         "model": a.model,
+        "llama_baseline": BASE,
         "config": cfg,
         "rounds": rounds,
         "rest_s": rest,
@@ -333,7 +402,7 @@ def main():
             "agents8_llama": "step_ms = 1000*t_tg/tg, agg_tok_s = speed_tg, prefill_tok_s = speed_pp",
             "single_blood": "prefill covers P-1 tokens; decode_tok_s = n*1000/decode_ms across all n decode steps",
             "ttft": "wall clock of one warm process run with -n 1, after one untimed run",
-            "rss": "peak_rss_bytes from /usr/bin/time -l on the 3,072-token 8-agent run",
+            "rss": "peak resident set size via wait4() rusage (ru_maxrss) on the 3,072-token 8-agent run",
         },
         "samples": samples,
         "summary": summ,

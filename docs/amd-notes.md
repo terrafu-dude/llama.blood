@@ -315,3 +315,88 @@ one-line change in `hip_launch` (skip the `hipGraphBuild`/`hipGraphLaunch` branc
   in the template header (`template <..., class Seen, class Store>`) — writing `class Seen` only
   in the parameter list declares an incomplete type per function, and braced-init-list call
   arguments (`SeenAll{n}`) additionally defeat template deduction (use a named local).
+
+## T5 — End-to-end parity + Strix Halo benchmarks (2026-12-31)
+
+Branch `amd/hip-port` @ `50df59f` (T4). Everything below ran in the persistent `blood-t5`
+container (`rocm/dev-ubuntu-24.04`, repo at `/work`, `/dev/kfd` + `/dev/dri/renderD128`
+passthrough) against a freshly rebuilt fatbin (689,456 B, matches the T4 record) and a fresh
+`blood_cpp` built from this tree. Reference engine: llama.cpp **b13707** — the container's
+`/tmp` source tree was hash-verified byte-identical to the official b13707 tarball
+(sha256 `d1233b03…c7eb`, 0 diff lines over 5,010 scoped files), so its prebuilt HIP binaries
+(`GGML_HIP=ON GGML_HIP_GRAPHS=ON GGML_HIP_NO_VMM=ON`, Release, 392/392) are a valid baseline.
+A second b13707 build with `GGML_VULKAN=ON` was produced in the same container for the Vulkan
+comparison (see dev-env notes).
+
+### §7 checklist results
+
+1. **Device**: `rocm-smi` reports `AMD Radeon 8060S`, card model `0x1586`, vendor `0x1002`,
+   SKU `STRXLGEN`; HIP sees `gfx1151`, 62,890 MiB UMA.
+2. **selfcheck**: GPU path → `shaders ok, max buffer 65945378816, page size 4096` (rc 0).
+   No-GPU path (`HIP_VISIBLE_DEVICES=-1`) → `error: no GPU backend found: NVIDIA: cannot load
+   libcuda.so.1; AMD: no AMD GPU found (hipInit: hipErrorNoDevice)` (rc 1, clean, no fallback).
+3. **Per-kernel parity**: `ops_cases` + `mm_cases` rc 0; `attn_cases` **144/144, worst
+   max_abs_err 9.3e-07** (1e-3 gate, ~1000× margin) — same numbers as T4, re-confirmed on the
+   rebuilt fatbin.
+4. **Graph replay**: covered by the T4 blood test (`graph_tests.blood`, direct-vs-replay
+   byte-identical logits) which passes in this run's `blood test` (see item 9), plus
+   `check_greedy.py` exercising the decode_step graph path end-to-end (item 5).
+5. **End-to-end greedy**: `check_greedy.py` **3B: 20/20 (1 tie-rule), 1B: 20/20** vs the frozen
+   `tests/expected/` traces (rc 0 both).
+6. **Agents + kvstore**: `check_agents.py` frozen 8-agent trace **PASS**; `check_agents_v2.py`
+   8- and 16-agent shared-prefix outputs **identical to solo** (0 ties → no KV corruption);
+   `check_kvstore.py` `--kv-cache-dir` save→restart→load **byte-for-byte** on both models
+   (3B: 12 blocks restored; TTFT 9.44 s cold → 0.498 s restored).
+7. **Benchmarks**: see `bench/results/strix-halo-hip-2026-12-31.json` (Vulkan comparison deferred) (5 rounds, medians, TTFT, machine block).
+8. **Stability soak**: 33,782-token prompt (11× `shared_3072.txt`), 512-token decode: prefill
+   350.8 s (≈96 tok/s), decode 21.2 s (**24.1 tok/s** at 33K context), rc 0. `rocm-smi` sampled
+   every 5 s: 70/72 samples at 100% GPU use (one 67%, one 99% — sampling boundaries), no
+   GART/migration stall pattern, no silent CPU fallthrough (there is no CPU decode path; a
+   backend failure would abort). Under sustained bench load: 68 °C edge, ~122 W package.
+9. **blood check / lint / test** with GPU present: `blood check` **OK**, `blood lint` **OK**
+   (advice-only), `blood test` **141/143** — the 2 failures are the same pre-existing
+   Inkling-2-Mini fixture-missing server tests documented in the T4 section (identical
+   `bcpp.GpuError (tag 1)`, GPU-free, `models/` is gitignored). The audit §4 GpuError failures
+   were cleared by T3/T4 (23 → 2); nothing GPU-shaped remains.
+
+### Bench numbers (fill after runs)
+
+Llama 3.2 3B Q4_0 on AMD Radeon 8060S (`gfx1151`, Strix Halo, 122 GB UMA), 5 rounds (round 1 discarded, medians of rounds 2–5) from `bench/results/strix-halo-hip-2026-12-31.json`:
+
+| Workload | `blood_cpp` (HIP) | `llama.cpp` b13707 (HIP) |
+|---|---:|---:|
+| Single prefill 512 (tok/s) | 456.0 | 3,844.2 |
+| Single prefill 3072 (tok/s) | 397.3 | 3,493.5 |
+| Single decode tg64 (tok/s) | 57.1 | 98.8 |
+| 8 agents @ 1024 ctx agg (tok/s) | 141.1 | 537.6 |
+| 8 agents @ 3072 ctx agg (tok/s) | 137.4 | 467.2 |
+| 8 agents @ 4096 ctx agg (tok/s) | 135.7 | 440.5 |
+| 16 agents @ 3072 ctx agg (tok/s) | 162.2 | 771.5 |
+| Peak RSS, 8 agents @ 3072 (MB) | 2,089.9 | 881.1 |
+
+Note: T3 uses scalar matmul fallback (`wmma` deferred), which accounts for the prefill gap vs rocBLAS/WMMA in `llama.cpp`.
+
+### Dev-env notes
+
+- **In-container Vulkan (RADV)**: the ROCm dev image has no Vulkan stack and no root/apt.
+  Built b13707 with `GGML_VULKAN=ON` by staging cmake 3.31.10 + ninja 1.12.1 (prebuilt
+  tarballs → `/tmp/cm`), Vulkan-Headers 1.4.341, and the vendored shaderc/glslang/spirv-tools
+  sources (copied from the host build's FetchContent `_deps`, wired via
+  `FETCHCONTENT_SOURCE_DIR_*`). Runtime: noble `.deb`s fetched from archive.ubuntu.com and
+  `dpkg -x` into `/tmp/vkroot` (libvulkan1, mesa-vulkan-drivers, libllvm20, libdrm*, libxcb*,
+  libwayland-client0, libx11*, libxshmfence1, libpciaccess0, libelf1t64, libedit2, libxml2,
+  libzstd1, X11/ICU closure: libxau6, libxdmcp6, libx11-6, libbsd0, libmd0, libicu74, …),
+  linked with `-Wl,-rpath,/tmp/vkroot/usr/lib/x86_64-linux-gnu`. Run with
+  `LD_LIBRARY_PATH=/tmp/vkroot/usr/lib/x86_64-linux-gnu` +
+  `VK_ICD_FILENAMES=/tmp/vkroot/usr/share/vulkan/icd.d/radeon_icd.json` → backend reports
+  `AMD Radeon 8060S (RADV GFX1151)`.
+- **Parallel-link race**: `ninja` (default -j) intermittently failed linking
+  `libggml-vulkan.so` (undefined `vk*` refs) while the shaderc ExternalProject was still
+  touching its outputs; the identical command run manually always succeeded. `ninja -j 1`
+  for the remaining targets fixed it deterministically.
+- **`bench/run_bench.py` Linux portability** (committed with T5): peak RSS via
+  `os.wait4()` rusage instead of macOS `/usr/bin/time -l` — the pipes must be drained on
+  threads *before* `wait4()`, because `communicate()`/`wait()` reaps the child first
+  (`ChildProcessError: No child processes` otherwise); `binary_sizes()` uses `ldd` on Linux;
+  new `--baseline <dir>` flag so the same harness can run against the HIP and Vulkan builds;
+  `machine()` already emitted a Linux block (cpuinfo/meminfo/lspci/rocm-smi).
