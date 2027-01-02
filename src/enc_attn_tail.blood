@@ -2,7 +2,7 @@
 namespace bcpp
 
 @derive(Copy)
-pub struct AttnTailPipes { priv tail: Pipe, priv prefill: Pipe }
+pub struct AttnTailPipes { priv tail: Pipe, priv prefill: Pipe, priv tail_threads: u32 }
 
 /// Threads per threadgroup: 4 simdgroups of 32. Matches `ATTN_TAIL_SG` in `attn_tail.metal`.
 priv const ATTN_TAIL_THREADS: u32 = 128
@@ -12,6 +12,7 @@ pub fn AttnTailPipes.open(g: Gpu, s: Shape) -> AttnTailPipes needs { GpuSys } fa
     AttnTailPipes {
         tail: g.pipeline("attn_tail_b${s.rows}_r${r}_d${s.head_dim}", s.consts())?,
         prefill: g.pipeline("attn_prefill_r${r}_d${s.head_dim}", s.consts())?,
+        tail_threads: if g.is_vulkan() { std.num.max(ATTN_TAIL_THREADS, s.head_dim) } else { ATTN_TAIL_THREADS },
     }
 }
 
@@ -24,20 +25,25 @@ pub fn AttnTailPipes.enc_tail(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams,
     e.buf(2, v.buf, v.off)?
     e.buf(3, part_o.buf, part_o.off)?
     e.buf(4, part_ms.buf, part_ms.off)?
-    e.params(5, a.words())?
+    a.bind(e, 5)?
     e.buf(6, tail_len.buf, tail_len.off)?
-    e.dispatch([s.kv_heads, s.rows, 1u32], [ATTN_TAIL_THREADS, 1u32, 1u32])?
+    e.dispatch([s.kv_heads, s.rows, 1u32], [p.tail_threads, 1u32, 1u32])?
 }
 
 /// out [n, H*D]: query row `i` of q [n, H, D] attends to shared positions 0 to `a.pos0 + i`.
 pub fn AttnTailPipes.enc_prefill(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
+    p.prefill.enc_prefill_attention(e, s, a, q, k, v, out, n)?
+}
+
+/// Binds the shared input layout used by both prefill attention variants.
+pub fn Pipe.enc_prefill_attention(p: Pipe, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
     if n == 0 { return }
-    e.pipe(p.prefill)?
+    e.pipe(p)?
     e.buf(0, q.buf, q.off)?
     e.buf(1, k.buf, k.off)?
     e.buf(2, v.buf, v.off)?
     e.buf(3, out.buf, out.off)?
-    e.params(4, a.words())?
+    a.bind(e, 4)?
     e.params(5, [n])?
     e.dispatch([s.kv_heads, (n + 7) / 8, 1u32], [s.head_dim, 1u32, 1u32])?
 }

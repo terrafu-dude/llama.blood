@@ -1,0 +1,112 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t w;
+    uint64_t x;
+    uint64_t y;
+    uint n_in;
+    uint n_out;
+    uint n_rows;
+    uint row_bytes;
+} pc;
+
+// 64 rows x 64 outputs per workgroup, K tiled by 32.
+// +1 padding avoids shared memory bank conflicts.
+shared float xs[64][33];
+shared float ws[64][33];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint o0 = gl_WorkGroupID.x * 64u;
+    uint r0 = gl_WorkGroupID.y * 64u;
+
+    uint load_row = tid >> 2;        // 0..63
+    uint load_part = tid & 3u;       // 0..3 (8 elements per thread -> 32 elements per row)
+
+    uint tx = tid & 15u;             // 0..15 -> 4 output cols each (64 total)
+    uint ty = tid >> 4;              // 0..15 -> 4 X rows each (64 total)
+
+    float acc[4][4];
+    for (uint dr = 0u; dr < 4u; dr++)
+        for (uint dc = 0u; dc < 4u; dc++)
+            acc[dr][dc] = 0.0;
+
+    uint xr = r0 + load_row;
+    uint wo = o0 + load_row;
+    uint64_t w_row_addr = pc.w + uint64_t(min(wo, pc.n_out - 1u)) * uint64_t(pc.row_bytes);
+    uint64_t x_row_addr = pc.x + uint64_t(min(xr, pc.n_rows - 1u)) * uint64_t(pc.n_in) * 4ul;
+
+    for (uint k0 = 0u; k0 < pc.n_in; k0 += 32u) {
+        uint c0 = load_part << 3;
+        if (xr < pc.n_rows) {
+            F32Buf xb = F32Buf(x_row_addr + uint64_t(k0 + c0) * 4ul);
+            for (uint i = 0u; i < 8u; i++) {
+                xs[load_row][c0 + i] = xb.d[i];
+            }
+        } else {
+            for (uint i = 0u; i < 8u; i++) xs[load_row][c0 + i] = 0.0;
+        }
+
+        if (wo < pc.n_out) {
+            float wv[8];
+            decode8_q(w_row_addr, k0, load_part, wv);
+            for (uint i = 0u; i < 8u; i++) ws[load_row][c0 + i] = wv[i];
+        } else {
+            for (uint i = 0u; i < 8u; i++) ws[load_row][c0 + i] = 0.0;
+        }
+
+        barrier();
+
+        uint rbase = ty << 2;
+        uint cbase = tx << 2;
+        for (uint k = 0u; k < 32u; k++) {
+            float xv0 = xs[rbase + 0u][k];
+            float xv1 = xs[rbase + 1u][k];
+            float xv2 = xs[rbase + 2u][k];
+            float xv3 = xs[rbase + 3u][k];
+            float wv0 = ws[cbase + 0u][k];
+            float wv1 = ws[cbase + 1u][k];
+            float wv2 = ws[cbase + 2u][k];
+            float wv3 = ws[cbase + 3u][k];
+
+            acc[0][0] = fma(xv0, wv0, acc[0][0]);
+            acc[0][1] = fma(xv0, wv1, acc[0][1]);
+            acc[0][2] = fma(xv0, wv2, acc[0][2]);
+            acc[0][3] = fma(xv0, wv3, acc[0][3]);
+
+            acc[1][0] = fma(xv1, wv0, acc[1][0]);
+            acc[1][1] = fma(xv1, wv1, acc[1][1]);
+            acc[1][2] = fma(xv1, wv2, acc[1][2]);
+            acc[1][3] = fma(xv1, wv3, acc[1][3]);
+
+            acc[2][0] = fma(xv2, wv0, acc[2][0]);
+            acc[2][1] = fma(xv2, wv1, acc[2][1]);
+            acc[2][2] = fma(xv2, wv2, acc[2][2]);
+            acc[2][3] = fma(xv2, wv3, acc[2][3]);
+
+            acc[3][0] = fma(xv3, wv0, acc[3][0]);
+            acc[3][1] = fma(xv3, wv1, acc[3][1]);
+            acc[3][2] = fma(xv3, wv2, acc[3][2]);
+            acc[3][3] = fma(xv3, wv3, acc[3][3]);
+        }
+
+        barrier();
+    }
+
+    uint rbase = r0 + (ty << 2);
+    uint cbase = o0 + (tx << 2);
+    for (uint dr = 0u; dr < 4u; dr++) {
+        uint row = rbase + dr;
+        if (row < pc.n_rows) {
+            F32BufRW yb = F32BufRW(pc.y + (uint64_t(row) * uint64_t(pc.n_out) + uint64_t(cbase)) * 4ul);
+            for (uint dc = 0u; dc < 4u; dc++) {
+                if (cbase + dc < pc.n_out) {
+                    yb.d[dc] = acc[dr][dc];
+                }
+            }
+        }
+    }
+}

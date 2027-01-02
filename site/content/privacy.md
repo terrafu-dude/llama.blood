@@ -4,7 +4,7 @@ The engine generates replies on your computer. What else can see the prompt depe
 
 ## Terminal
 
-The CLI reads the model and your input locally. Its Blood package omits the `.Net` capability. On macOS and Linux, the [seal check](https://github.com/Heman10x-NGU/llama.blood/blob/main/tests/check_seal.sh) scans imports for known networking functions and checks linked libraries. It found zero network symbols in the CLI. On Windows, `dumpbin /imports blood_cpp.exe` showed one Winsock import with Blood 0.0.25, `closesocket` (ordinal 3). The CLI had no direct imports for creating sockets, connecting, sending or receiving.
+The CLI reads the model and your input locally. Its Blood package omits the `.Net` capability. On macOS and Linux, the [seal check](https://github.com/Heman10x-NGU/llama.blood/blob/main/tests/check_seal.sh) scans imports for known networking functions and checks linked libraries. It found zero network symbols in the CLI. On Windows, `dumpbin /imports blood_cpp.exe` shows four Winsock imports with Blood 0.0.28: `closesocket`, `ioctlsocket`, `setsockopt` and `WSAGetLastError` (ordinals 3, 10, 21 and 111). A minimal Blood program has the same four. The CLI has no direct imports for creating sockets, connecting, sending or receiving.
 
 The CLI can start other processes, and Blood’s capability checks don’t cover native bridge code. Use operating system controls if you need to block network traffic.
 

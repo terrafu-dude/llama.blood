@@ -75,6 +75,8 @@ pub fn Gpu.open() -> Gpu needs { GpuSys } fails { GpuError } {
 
 pub fn Gpu.info(g: Gpu, what: u32) -> u64 needs { GpuSys } { GpuSys.bc_device_info(g.dev, what) }
 
+pub fn Gpu.is_vulkan(g: Gpu) -> bool needs { GpuSys } { g.info(6) == 1 }
+
 pub fn Gpu.map_file(g: Gpu, path: str, mut file_len: u64) -> Buf needs { GpuSys } fails { GpuError } {
     let raw: u64 = 0
     check(GpuSys.bc_map_file(g.dev, path, mut raw, mut file_len))?

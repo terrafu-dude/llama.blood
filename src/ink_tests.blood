@@ -32,6 +32,25 @@ test "a safetensors header must cover the data once" {
     assert header_error("{\"a\":$F32_4,\"b\":{\"dtype\":\"U8\",\"shape\":[8],\"data_offsets\":[8,16]}}") == "the tensors leave a gap or overlap at byte 16"
 }
 
+test "a safetensors file is read through a symbolic link" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("inkhead")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        // A header that is longer than the path of the link, as in a Hugging Face cache, where a snapshot links to its blobs.
+        let text = "{\"a\":$F32_4}"
+        let bytes: Vec<u8> = [text.len().to_u8(), 0, 0, 0, 0, 0, 0, 0]
+        for b in std.bytes.of_str(text) { bytes.push(b) }
+        for _i in 0u64..16 { bytes.push(0u8) }
+        let blob = tmp.join("blob")?
+        let link = tmp.join("model.safetensors")?
+        std.sys.Fs.write(blob, bytes)?
+        std.sys.Fs.symlink("blob", link)?
+        let head = file_head(link)?
+        assert head.base == 8 + text.len() && head.tensors.len() == 1
+    }
+}
+
 test "a safetensors header with a bad tensor is refused" {
     assert header_error("{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,12]}}") == "tensor a has bad data offsets"
     assert header_error("{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[16,0]}}") == "tensor a has bad data offsets"
@@ -43,6 +62,39 @@ test "a safetensors header with a bad tensor is refused" {
     assert header_error("{\"a\":{\"dtype\":\"F32\",\"shape\":[-4],\"data_offsets\":[0,16]}}") == "the safetensors header is not valid JSON"
     assert header_error("{\"a\":$F32_4") == "the safetensors header is not valid JSON"
     assert header_error("[1]") == "the safetensors header is not valid JSON"
+}
+
+test "a model directory routes to the Inkling 2 path, and must hold a tokenizer.json" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("bcpp-ink-route")?
+        defer std.test.TempDir.close_quiet(move d)
+        let dir = d.path()
+        // A directory model is an Inkling 2 model, so the command reaches the ink path without --inkling.
+        assert inkling_route(["generate", dir.clone(), "--prompt", "hi", "-n", "4"], false)
+        assert inkling_route(["tokenize", dir.clone(), "file"], false)
+        assert inkling_route(["info", dir.clone()], false)
+        // A file model stays on the GGUF path, even when the command could be Inkling 2.
+        let file = d.join("m.gguf")?
+        std.sys.Fs.write_atomic(file, [])?
+        assert !inkling_route(["generate", file.clone(), "-n", "1"], false)
+        // A symlink to the directory counts too: models are linked, not moved.
+        if !std.os.windows() {
+            let link = d.join("linked")?
+            std.sys.Fs.symlink(dir.clone(), link.clone())?
+            assert inkling_route(["generate", link, "-n", "1"], false)
+        }
+        // Commands without a model, and an explicitly given --inkling, as before.
+        assert !inkling_route(["selfcheck"], false)
+        assert inkling_route(["selfcheck"], true)
+        // The tokenizer path names the missing file instead of letting the GGUF loader map the directory.
+        let refused = try {
+            let _p = ink_tok_path(dir)?
+            ""
+        } catch { GpuError { message } => message }
+        assert refused == "$dir is a directory with no tokenizer.json: pass a .gguf model file, or an Inkling 2 model directory"
+        std.sys.Fs.write_atomic(d.join("tokenizer.json")?, std.bytes.of_str("{}"))?
+        assert ink_tok_path(dir)? == "$dir/tokenizer.json"
+    }
 }
 
 test "effort names have the values of the chat template" {
@@ -282,4 +334,16 @@ test "few new tokens keep the older convolution history, and a snapshot has only
     h.loaded(counted(5000))
     assert h.turn(counted(5000)) is .None && h.ids.len() == 5000
     assert h.turn(branch(4999, 3)) is .None && h.ids.len() == 0
+}
+
+test "safetensors header rejects shape product overflowing u64" {
+    // 2^20 * 2^19 = 2^39 <= 1e12, then * 2^25 = 2^64 overflows u64!
+    let bad = std.bytes.of_str("{\"x\":{\"dtype\":\"U8\",\"shape\":[1048576,524288,33554432],\"data_offsets\":[0,0]}}")
+    let rejected = try {
+        let _ = ink_parse_header(bad, 0)?
+        false
+    } catch {
+        GpuError { .. } => true
+    }
+    assert rejected
 }

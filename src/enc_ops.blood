@@ -18,10 +18,19 @@ pub struct OpsPipes {
     priv swiglu: Pipe
     priv add: Pipe
     priv argmax: Pipe
+    priv em_iq3_s: Option<Pipe>
+    priv rms_norm_now: Option<Pipe>
 }
 
 pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuError } {
     let c = s.consts()
+    // Only CUDA has an IQ3_S embedding kernel. A backend without it opens no pipeline and says so when a model needs
+    // it, so other files still run there.
+    let em_iq3_s: Option<Pipe> = .None
+    if (try g.pipeline("embed_iq3_s", c)) is .Ok(pipe) { em_iq3_s = .Some(pipe) }
+    // Only CUDA has the weightless norm; a backend without it says so when a model needs it.
+    let rms_norm_now: Option<Pipe> = .None
+    if (try g.pipeline("rms_norm_now", c)) is .Ok(pipe) { rms_norm_now = .Some(pipe) }
     OpsPipes {
         embed: g.pipeline("embed_q6_K", c)?,
         em_q4_0: g.pipeline("embed_q4_0", c)?,
@@ -38,6 +47,31 @@ pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuE
         swiglu: g.pipeline("swiglu", c)?,
         add: g.pipeline("add", c)?,
         argmax: g.pipeline("argmax", c)?,
+        em_iq3_s: em_iq3_s,
+        rms_norm_now: rms_norm_now,
+    }
+}
+
+/// Weightless RMS norm. Glimmer's embedding norm and its two post-norms have no learned scale.
+pub fn OpsPipes.enc_rms_norm_now(p: OpsPipes, e: Enc, x: At, out: At, n: u32, n_embd: u32, eps: f32) needs { GpuSys } fails { GpuError } {
+    let .Some(pipe) = p.rms_norm_now else { fail GpuError { message: "a weightless RMS norm needs an NVIDIA GPU: this backend has no kernel for it" } }
+    e.pipe(pipe)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, out.buf, out.off)?
+    e.params(2, [n, n_embd, eps.to_bits()])?
+    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// The pipelines only Muse Glimmer uses: an unrotated KV store, the attention gate, and the logit shape.
+@derive(Copy)
+pub struct GlimmerPipes { priv kv_store: Pipe, priv sigmoid_mul: Pipe, priv logit_softcap: Pipe }
+
+pub fn GlimmerPipes.open(g: Gpu, s: Shape) -> GlimmerPipes needs { GpuSys } fails { GpuError } {
+    let c = s.consts()
+    GlimmerPipes {
+        kv_store: g.pipeline("kv_store_nope", c)?,
+        sigmoid_mul: g.pipeline("sigmoid_mul", c)?,
+        logit_softcap: g.pipeline("logit_softcap", c)?,
     }
 }
 
@@ -51,6 +85,11 @@ pub fn OpsPipes.split_rope(p: OpsPipes) -> OpsPipes {
 }
 
 /// out[i] = row `tokens[i]` of the weight `t` (any `token_embd` type the loader accepts), as float [n, t.n_in].
+priv fn em_iq3_s_pick(p: OpsPipes) -> Pipe fails { GpuError } {
+    let .Some(q) = p.em_iq3_s else { fail GpuError { message: "IQ3_S weights need an NVIDIA GPU: this backend has no kernel for them" } }
+    q
+}
+
 pub fn OpsPipes.enc_embed(p: OpsPipes, e: Enc, w: Buf, t: TensorRef, tokens: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
     let pipe = match t.ggml_type {
         14 => p.embed
@@ -59,6 +98,7 @@ pub fn OpsPipes.enc_embed(p: OpsPipes, e: Enc, w: Buf, t: TensorRef, tokens: At,
         8 => p.em_q8_0
         1 => p.em_f16
         30 => p.em_bf16
+        21 => em_iq3_s_pick(p)?
         _ => fail GpuError { message: "enc_embed: unsupported token_embd type ${t.ggml_type}" }
     }
     e.pipe(pipe)?
@@ -102,11 +142,9 @@ pub fn OpsPipes.enc_rope_q(p: OpsPipes, e: Enc, s: Shape, q_in: At, q_out: At, i
     e.dispatch([(pairs + 63) / 64, n, 1u32], [64u32, 1u32, 1u32])?
 }
 
-/// Rotates k [n, G*D] by pos, converts k and v to half, and writes row `i`, KV head `g` at
-/// element `row_base[i] + g * head_stride` of the K and V caches.
-pub fn OpsPipes.enc_kv_store(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cache: At, v_cache: At, inv_freq: At, pos: At, row_base: At, n: u32, head_stride: u32) needs { GpuSys } fails { GpuError } {
+priv fn enc_kv_store_pipe(pipe: Pipe, e: Enc, s: Shape, k: At, v: At, k_cache: At, v_cache: At, inv_freq: At, pos: At, row_base: At, n: u32, head_stride: u32, row_unit: u32) needs { GpuSys } fails { GpuError } {
     let pairs = s.kv_heads * s.head_dim / 2
-    e.pipe(p.kv_store)?
+    e.pipe(pipe)?
     e.buf(0, k.buf, k.off)?
     e.buf(1, v.buf, v.off)?
     e.buf(2, k_cache.buf, k_cache.off)?
@@ -115,7 +153,19 @@ pub fn OpsPipes.enc_kv_store(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cach
     e.buf(5, pos.buf, pos.off)?
     e.buf(6, row_base.buf, row_base.off)?
     e.params(7, [n, s.kv_heads, s.head_dim, head_stride])?
+    e.params(8, [row_unit])?
     e.dispatch([(pairs + 63) / 64, n, 1u32], [64u32, 1u32, 1u32])?
+}
+
+/// Rotates k [n, G*D] by pos, converts k and v to half, and writes row `i`, KV head `g` at
+/// element `row_base[i] + g * head_stride` of the K and V caches.
+pub fn OpsPipes.enc_kv_store(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cache: At, v_cache: At, inv_freq: At, pos: At, row_base: At, n: u32, head_stride: u32) needs { GpuSys } fails { GpuError } {
+    p.enc_kv_store_unit(e, s, k, v, k_cache, v_cache, inv_freq, pos, row_base, n, head_stride, 1)?
+}
+
+/// `enc_kv_store` with `row_base` in units of `row_unit` elements, so that a u32 reaches past 2^32 elements.
+pub fn OpsPipes.enc_kv_store_unit(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cache: At, v_cache: At, inv_freq: At, pos: At, row_base: At, n: u32, head_stride: u32, row_unit: u32) needs { GpuSys } fails { GpuError } {
+    enc_kv_store_pipe(p.kv_store, e, s, k, v, k_cache, v_cache, inv_freq, pos, row_base, n, head_stride, row_unit)?
 }
 
 /// out[i] = silu(gate[i]) * up[i] for `count` elements (float4 vectorized).
@@ -140,6 +190,36 @@ pub fn OpsPipes.enc_add(p: OpsPipes, e: Enc, a: At, b: At, out: At, count: u32) 
     e.dispatch([(n4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
 }
 
+/// Stores unrotated k and v as half into the K and V caches (for NoPE layers).
+pub fn GlimmerPipes.enc_kv_store(p: GlimmerPipes, e: Enc, s: Shape, k: At, v: At, k_cache: At, v_cache: At, inv_freq: At, pos: At, row_base: At, n: u32, head_stride: u32) needs { GpuSys } fails { GpuError } {
+    p.enc_kv_store_unit(e, s, k, v, k_cache, v_cache, inv_freq, pos, row_base, n, head_stride, 1)?
+}
+
+/// `GlimmerPipes.enc_kv_store` with `row_base` in units of `row_unit` elements.
+pub fn GlimmerPipes.enc_kv_store_unit(p: GlimmerPipes, e: Enc, s: Shape, k: At, v: At, k_cache: At, v_cache: At, inv_freq: At, pos: At, row_base: At, n: u32, head_stride: u32, row_unit: u32) needs { GpuSys } fails { GpuError } {
+    enc_kv_store_pipe(p.kv_store, e, s, k, v, k_cache, v_cache, inv_freq, pos, row_base, n, head_stride, row_unit)?
+}
+
+/// out[i] = a[i] * sigmoid(gate[i]) for `count` elements (float4 vectorized).
+pub fn GlimmerPipes.enc_sigmoid_mul(p: GlimmerPipes, e: Enc, a: At, gate: At, out: At, count: u32) needs { GpuSys } fails { GpuError } {
+    let n4 = count / 4
+    e.pipe(p.sigmoid_mul)?
+    e.buf(0, a.buf, a.off)?
+    e.buf(1, gate.buf, gate.off)?
+    e.buf(2, out.buf, out.off)?
+    e.params(3, [count, 1u32, 0u32])?
+    e.dispatch([(n4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// logits[i] = cap * tanh(logits[i] * scale / cap), or logits[i] *= scale when cap == 0.
+pub fn GlimmerPipes.enc_logit_softcap(p: GlimmerPipes, e: Enc, logits: At, count: u32, scale: f32, cap: f32) needs { GpuSys } fails { GpuError } {
+    let n4 = (count.to_u64() + 3) / 4
+    e.pipe(p.logit_softcap)?
+    e.buf(0, logits.buf, logits.off)?
+    e.params(1, [count, scale.to_bits(), cap.to_bits()])?
+    e.dispatch([((n4 + 255) / 256).to_u32(), 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
 /// tokens[i] = the lowest index of the largest value in row `i` of logits [n_rows, n_vocab].
 pub fn OpsPipes.enc_argmax(p: OpsPipes, e: Enc, logits: At, tokens: At, n_rows: u32, n_vocab: u32) needs { GpuSys } fails { GpuError } {
     e.pipe(p.argmax)?
@@ -147,4 +227,70 @@ pub fn OpsPipes.enc_argmax(p: OpsPipes, e: Enc, logits: At, tokens: At, n_rows: 
     e.buf(1, tokens.buf, tokens.off)?
     e.params(2, [n_vocab, n_rows, 0u32])?
     e.dispatch([n_rows, 1u32, 1u32], [1024u32, 1u32, 1u32])?
+}
+
+
+/// Vulkan-only drafter kernels, opened only when a drafter is loaded.
+@derive(Copy)
+pub struct DFlashPipes { priv conv: Pipe, priv topk16: Pipe, priv select: Pipe, priv attn: Pipe }
+
+pub fn DFlashPipes.open(g: Gpu, s: Shape) -> DFlashPipes needs { GpuSys } fails { GpuError } {
+    let c = s.consts()
+    let r = s.heads / s.kv_heads
+    DFlashPipes {
+        conv: g.pipeline("dflash_conv", c)?,
+        topk16: g.pipeline("topk16", c)?,
+        select: g.pipeline("dflash_select", c)?,
+        attn: g.pipeline("attn_prefill_dflash_r${r}_d${s.head_dim}", c)?,
+    }
+}
+
+/// All query positions can see the entire noise block; preceding context is windowed.
+pub fn DFlashPipes.enc_attn(p: DFlashPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
+    p.attn.enc_prefill_attention(e, s, a, q, k, v, out, n)?
+}
+
+/// Copies `[n_rows, n_embd]` from `src` into tap slot `tap_idx` of `dst` (`[n_rows, n_taps * n_embd]`).
+pub fn enc_tap_copy(pipe: Pipe, e: Enc, src: At, dst: At, n_rows: u32, n_embd: u32, n_taps: u32, tap_idx: u32) needs { GpuSys } fails { GpuError } {
+    let total = n_rows * n_embd
+    e.pipe(pipe)?
+    e.buf(0, src.buf, src.off)?
+    e.buf(1, dst.buf, dst.off)?
+    e.params(2, [n_rows, n_embd, n_taps, tap_idx])?
+    e.dispatch([(total + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// DFlash2 dynamic grouped depthwise causal conv (kernel_size=2) for `side` (0=in, 1=out).
+pub fn DFlashPipes.enc_dflash_conv(p: DFlashPipes, e: Enc, hidden: At, dyn: At, base: At, out: At, n_rows: u32, n_embd: u32, group_size: u32, side: u32) needs { GpuSys } fails { GpuError } {
+    let total = n_rows * n_embd
+    e.pipe(p.conv)?
+    e.buf(0, hidden.buf, hidden.off)?
+    e.buf(1, dyn.buf, dyn.off)?
+    e.buf(2, base.buf, base.off)?
+    e.buf(3, out.buf, out.off)?
+    e.params(4, [n_rows, n_embd, group_size, side])?
+    e.dispatch([(total + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Selects per-row top-k token IDs and logit values from `logits [n_rows, n_vocab]`.
+pub fn DFlashPipes.enc_topk16(p: DFlashPipes, e: Enc, logits: At, out_ids: At, out_vals: At, n_rows: u32, n_vocab: u32, top_k: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.topk16)?
+    e.buf(0, logits.buf, logits.off)?
+    e.buf(1, out_ids.buf, out_ids.off)?
+    e.buf(2, out_vals.buf, out_vals.off)?
+    e.params(3, [n_rows, n_vocab, top_k])?
+    e.dispatch([n_rows, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// GPU-resident DFlash2 greedy pairwise selector walk writing `[count, tok0, ...]`.
+pub fn DFlashPipes.enc_dflash_select(p: DFlashPipes, e: Enc, topk_ids: At, topk_vals: At, sel_gate: At, sel_prev: At, sel_next: At, out_toks: At, anchor_tok: u32, n_draft: u32, top_k: u32, rank: u32, p_min: f32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.select)?
+    e.buf(0, topk_ids.buf, topk_ids.off)?
+    e.buf(1, topk_vals.buf, topk_vals.off)?
+    e.buf(2, sel_gate.buf, sel_gate.off)?
+    e.buf(3, sel_prev.buf, sel_prev.off)?
+    e.buf(4, sel_next.buf, sel_next.off)?
+    e.buf(5, out_toks.buf, out_toks.off)?
+    e.params(6, [anchor_tok, n_draft, top_k, rank, p_min.to_bits()])?
+    e.dispatch([1u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
 }

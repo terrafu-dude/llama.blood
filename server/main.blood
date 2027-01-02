@@ -1,7 +1,7 @@
 /// `llama-blood-server MODEL`: OpenAI and Anthropic chat APIs on 127.0.0.1.
 namespace llama_blood_server
 
-priv const USAGE: str = "usage: llama-blood-server MODEL [--port N] [--ctx N] [--tail N] [--agents N] [--prefix-slots N] [--chat-template NAME] [--no-think] [--allow-origin URL]... [--kv-cache-dir DIR] [--kv-cache-size GB]\n  --port 8080     port on 127.0.0.1, 0 picks a free one\n  --ctx 8192      most tokens in a prompt, 65536 for Inkling 2\n  --tail 1024     private tokens per request: the reply plus up to 256 tokens after the shared prefix. 8192 for Inkling 2, where\n                  half of them can come after the shared prefix\n  --agents 16     requests that run at once, 1 to 16, or up to 64 for Inkling 2\n  --prefix-slots 1  shared prompts to keep in GPU memory, each with room for --ctx tokens. GGUF models only\n  --no-think      Qwen3 answers without thinking first. Inkling 2 gets effort 0, but may still think\n  --allow-origin  let web pages of this origin use the server\n  --kv-cache-dir  keep the K and V of prompts in DIR, made mode 0700, to read them back after a restart\n  --kv-cache-size 20  most GB (10^9 bytes) of files in DIR; the oldest go first\n\nMODEL is a GGUF file or the directory of Inkling 2 Mini, which also takes:\n  --spec dflash2  guess tokens with the drafter in MODEL-DFlash2, or in the directory after --drafter\n  --ze-mode ze    ze keeps every token the same as without guesses, mze accepts more guesses and may change tokens,\n                  and sb:NATS gives guesses a head start of 0 to 2 nats (0.35 without :NATS)\n\n  -h, --help      print this text\n  -V, --version   print the version"
+priv const USAGE: str = "usage: llama-blood-server MODEL [--port N] [--ctx N] [--tail N] [--agents N] [--prefix-slots N] [--draft N] [--draft-model PATH] [--draft-p-min P] [--chat-template NAME] [--reasoning-effort LEVEL] [--no-think] [--allow-origin URL]... [--kv-cache-dir DIR] [--kv-cache-size GB]\n  --port 8080     port on 127.0.0.1, 0 picks a free one\n  --ctx 8192      most tokens in a prompt, 65536 for Inkling 2\n  --tail 1024     private tokens per request: the reply plus up to 256 tokens after the shared prefix. 8192 for Inkling 2, where\n                  half of them can come after the shared prefix\n  --agents 16     requests that run at once, 1 to 16, or up to 64 for Inkling 2\n  --prefix-slots 1  shared prompts to keep in GPU memory, each with room for --ctx tokens. GGUF models only\n  --draft N       maximum guesses for greedy GGUF requests, 0 to 15 (off by default; 15 with a drafter)\n  --draft-model   DFlash2 drafter GGUF (Vulkan)\n  --draft-p-min   confidence cutoff for DFlash2, 0 to 1 (default 0)\n  --reasoning-effort LEVEL  Glimmer default: low, medium, high, or xhigh\n  --no-think      Qwen3 answers without thinking first. Inkling 2 gets effort 0, but may still think\n  --allow-origin  let web pages of this origin use the server\n  --kv-cache-dir  keep the K and V of prompts in DIR, made mode 0700, to read them back after a restart\n  --kv-cache-size 20  most GB (10^9 bytes) of files in DIR; the oldest go first\n\nMODEL is a GGUF file or the directory of Inkling 2 Mini, which also takes:\n  --spec dflash2  guess tokens with the drafter in MODEL-DFlash2, or in the directory after --drafter\n  --ze-mode ze    ze keeps every token the same as without guesses, mze accepts more guesses and may change tokens,\n                  and sb:NATS gives guesses a head start of 0 to 2 nats (0.35 without :NATS)\n\n  -h, --help      print this text\n  -V, --version   print the version"
 /// Largest request body.
 priv const MAX_BODY: u64 = 16_777_216
 
@@ -12,7 +12,11 @@ priv struct Flags {
     tail: u32
     agents: u32
     prefixes: u32
+    draft: Option<u32> = .None
+    draft_model: str = ""
+    draft_p_min: f32 = 0.0f32
     template: str
+    reasoning_effort: str = ""
     no_think: bool
     origins: Vec<str>
     kv_dir: str
@@ -49,7 +53,15 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
             "--tail" => f.tail = number(a, v, 64, 1_048_576)?
             "--agents" => f.agents = number(a, v, 1, bcpp.INK_CREW.to_u32())?
             "--prefix-slots" => f.prefixes = number(a, v, 1, 1_000_000)?
+            "--draft" => f.draft = .Some(number(a, v, 0, bcpp.SPEC_MAX_DRAFT)?)
+            "--draft-model" => f.draft_model = v
+            "--draft-p-min" => {
+                let p = std.num.parse_f32(v) catch { _ => fail bcpp.GpuError { message: "$a wants a number, got $v" } }
+                if !std.f32.is_finite(p) || p < 0.0f32 || p > 1.0f32 { fail bcpp.GpuError { message: "$a must be from 0 to 1, got $v" } }
+                f.draft_p_min = p
+            }
             "--chat-template" => f.template = v
+            "--reasoning-effort" => { let _ = bcpp.glimmer_strength(v)?; f.reasoning_effort = v }
             "--allow-origin" => f.origins.push(v)
             "--kv-cache-dir" => f.kv_dir = v
             "--kv-cache-size" => f.kv_gb = number(a, v, 1, 1_000_000)?
@@ -99,6 +111,7 @@ pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, n
     let trained = m.config.context_length
     let most = if trained > 0 { std.num.min(ctx, trained) } else { ctx }
     let gr = bcpp.Graph.open(g, m, most, tail, agents)?
+    gr.set_eog(tok.eog)?
     gr.open_row_sizes()?
     let widest: u64 = 1
     for t in tok.vocab { widest = std.num.max(widest, t.len()) }
@@ -125,7 +138,7 @@ priv fn Engine.open_ink(f: Flags, reserve: u64) -> Engine needs { bcpp.GpuSys, s
     let (spec, drafter) = bcpp.ink_spec_flags(f.model, f.spec, f.drafter, f.ze_mode)?
     let ctx = std.num.min(if f.ctx == 0 { 65_536 } else { f.ctx }, bcpp.INK_POSITIONS.to_u32())
     let tail = if f.tail == 0 { 8192 } else { f.tail }
-    let tok = bcpp.Tokenizer.from_json("${f.model}/tokenizer.json")?
+    let tok = bcpp.Tokenizer.from_json(bcpp.ink_tok_path(f.model)?)?
     let marks = ink_marks(tok)?
     let widest: u64 = 1
     for t in tok.vocab { widest = std.num.max(widest, t.len()) }
@@ -141,17 +154,32 @@ priv fn Engine.open_ink(f: Flags, reserve: u64) -> Engine needs { bcpp.GpuSys, s
     }
 }
 
-/// Whether `path` is a directory, which only Inkling 2 is.
-priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false } }
-
 priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuError, std.sys.IoError, http.RouteConflict } {
     // Free disk space a save leaves, in GB. Only tests change it.
     let reserve_gb = std.num.parse_u64(std.sys.Env.var("LLAMA_BLOOD_KV_RESERVE_GB") ?? "10") ?? 10
     let reserve = if reserve_gb > 1_000_000_000 { std.u64.MAX } else { reserve_gb * 1_000_000_000 }
-    let ink = is_dir(f.model)
+    let ink = bcpp.ink_dir(f.model)
+    if ink && (f.draft.is_some() || !f.draft_model.is_empty() || f.draft_p_min != 0.0f32) {
+        fail bcpp.GpuError { message: "GGUF draft flags need a GGUF model; for Inkling use --spec and --drafter" }
+    }
     if !ink && f.spec != "" { fail bcpp.GpuError { message: "--spec needs the directory of Inkling 2 Mini" } }
     if ink && f.prefixes > 1 { fail bcpp.GpuError { message: "--prefix-slots needs a GGUF model" } }
+    let req_draft = f.draft ?? (if f.draft_model.is_empty() { 0u32 } else { bcpp.SPEC_MAX_DRAFT })
+    if !ink && f.prefixes > 1 && req_draft > 0 && !f.draft_model.is_empty() {
+        fail bcpp.GpuError { message: "--prefix-slots cannot be used with --draft-model" }
+    }
     let en = if ink { Engine.open_ink(f, reserve)? } else { Engine.open(f.model, if f.ctx == 0 { 8192 } else { f.ctx }, if f.tail == 0 { 1024 } else { f.tail }, f.agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)? }
+    if !f.reasoning_effort.is_empty() {
+        if en.host.style != bcpp.ChatStyle.Glimmer { fail bcpp.GpuError { message: "--reasoning-effort needs a Muse Glimmer model" } }
+        en.host.reasoning_effort = f.reasoning_effort.clone()
+    }
+    en.draft = req_draft
+    if en.draft > 0 && !en.gr[0].supports_speculation() { fail bcpp.GpuError { message: "GGUF speculation requires the Vulkan backend" } }
+    en.draft_p_min = f.draft_p_min
+    if en.draft > 0 && !f.draft_model.is_empty() {
+        let m = bcpp.DFlashModel.open(en.gr[0].gpu(), f.draft_model, en.gr[0].config)?
+        en.dflash.push(bcpp.DFlash.open(move m, mut en.gr[0])?)
+    }
     if f.prefixes > 1 { en.add_prefixes(f.prefixes - 1)? }
     let about = "${en.host.model}, context ${en.host.ctx}, ${f.agents} requests at once"
     let state = std.sync.Shared.new_mutex<Engine>(move en)

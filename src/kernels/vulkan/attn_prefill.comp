@@ -1,0 +1,116 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint C_ROWS = 1u;
+layout(constant_id = 1) const uint C_HEADS = 32u;
+layout(constant_id = 2) const uint C_KV_HEADS = 2u;
+layout(constant_id = 3) const uint C_HEAD_DIM = 128u;
+layout(constant_id = 4) const uint C_CHUNK = 512u;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t q;
+    uint64_t k;
+    uint64_t v;
+    uint64_t out_buf;
+    uint prefix_len;
+    uint prefix_cap;
+    uint tail_cap;
+    uint agent_stride;
+    uint n_prefix_parts;
+    uint n_parts;
+    uint scale_bits;
+    uint pos0;
+    uint swa_window;
+    uint n;
+} pc;
+
+shared float sm_dot[8][gl_WorkGroupSize.x];
+
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.x;
+    uint q0 = gl_WorkGroupID.y * 8u;
+    if (q0 >= pc.n) return;
+    uint count = min(8u, pc.n - q0);
+    uint R = C_HEADS / C_KV_HEADS;
+    float scale = uintBitsToFloat(pc.scale_bits);
+
+    uint64_t k_head = pc.k + uint64_t(g) * uint64_t(pc.prefix_cap) * uint64_t(C_HEAD_DIM) * 2ul;
+    uint64_t v_head = pc.v + uint64_t(g) * uint64_t(pc.prefix_cap) * uint64_t(C_HEAD_DIM) * 2ul;
+
+    uint swa = pc.swa_window;
+    uint t_min = 0u;
+    if (swa > 0u && pc.pos0 + q0 + 1u > swa) {
+        t_min = pc.pos0 + q0 + 1u - swa;
+    }
+#ifdef DFLASH
+    t_min = min(pc.pos0, t_min);
+    uint t_max = pc.pos0 + pc.n;
+#else
+    uint t_max = pc.pos0 + q0 + count;
+#endif
+
+    uint M = count * R;
+    for (uint r0 = 0u; r0 < M; r0 += 8u) {
+        uint cnt = min(8u, M - r0);
+        float qr[8];
+        float o[8];
+        float m[8];
+        float z[8];
+        uint qpos[8];
+        for (uint j = 0u; j < 8u; j++) {
+            o[j] = 0.0;
+            m[j] = -3.402823466e+38;
+            z[j] = 0.0;
+            qpos[j] = 0u;
+            if (j < cnt) {
+                uint r = r0 + j;
+                uint qi = r % count;
+                uint h = g * R + (r / count);
+                qpos[j] = pc.pos0 + q0 + qi;
+                qr[j] = F32Buf(pc.q + ((uint64_t(q0 + qi) * uint64_t(C_HEADS) + uint64_t(h)) * uint64_t(C_HEAD_DIM) + uint64_t(d)) * 4ul).d[0];
+            } else {
+                qr[j] = 0.0;
+            }
+        }
+
+        for (uint t = t_min; t < t_max; t++) {
+            uint64_t kv_bytes = (uint64_t(t) * uint64_t(C_HEAD_DIM) + uint64_t(d)) * 2ul;
+            float kt = float(F16Buf(k_head + kv_bytes).d[0]);
+            float vt = float(F16Buf(v_head + kv_bytes).d[0]);
+
+            for (uint j = 0u; j < cnt; j++) {
+                float s = subgroupAdd(qr[j] * kt);
+                if (subgroupElect()) sm_dot[j][gl_SubgroupID] = s;
+            }
+            barrier();
+
+            for (uint j = 0u; j < cnt; j++) {
+#ifdef DFLASH
+                if (swa > 0u && t < pc.pos0 && qpos[j] - t >= swa) continue;
+#else
+                if (t > qpos[j] || (swa > 0u && qpos[j] - t >= swa)) continue;
+#endif
+                float dot_val = 0.0;
+                for (uint sg = 0u; sg < gl_NumSubgroups; sg++) dot_val += sm_dot[j][sg];
+                float score = dot_val * scale;
+                float nm = max(m[j], score);
+                float alpha = (z[j] > 0.0) ? exp(m[j] - nm) : 0.0;
+                float w = exp(score - nm);
+                o[j] = fma(w, vt, o[j] * alpha);
+                z[j] = z[j] * alpha + w;
+                m[j] = nm;
+            }
+            barrier();
+        }
+
+        for (uint j = 0u; j < cnt; j++) {
+            uint r = r0 + j;
+            uint qi = r % count;
+            uint h = g * R + (r / count);
+            float val = (z[j] > 0.0) ? (o[j] / z[j]) : 0.0;
+            F32BufRW(pc.out_buf + ((uint64_t(q0 + qi) * uint64_t(C_HEADS) + uint64_t(h)) * uint64_t(C_HEAD_DIM) + uint64_t(d)) * 4ul).d[0] = val;
+        }
+    }
+}

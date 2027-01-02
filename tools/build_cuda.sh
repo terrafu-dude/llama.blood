@@ -25,4 +25,5 @@ nvcc -t3 -O3 -std=c++17 -Werror all-warnings -I. ${BC_INK_TIMES:+-DIK_TIMES} "${
   echo "};"
 } > "$tmp/kernels_fatbin.h"
 mv "$tmp/kernels_fatbin.h" kernels_fatbin.h
+rm -f ../vulkan/kernels_spv.h
 echo "CUDA kernels ok: $(wc -c < kernels.fatbin | tr -d ' ') bytes"

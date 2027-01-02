@@ -14,7 +14,7 @@ Move a shared-prompt workload to llama.blood and you get up to 3.92× the throug
 | First token, one request | 26 ms | **16 ms** |
 | Qwen3 32B, engine only, 16 agents | 547 tok/s | **843 tok/s** |
 | Size on a Mac | **2.3 MB** | 18 MB |
-| CLI without network code | **Yes, 0 network symbols** ([Windows: only `closesocket`](./privacy.html)) | No, it can fetch models |
+| CLI without network code | **Yes, 0 network symbols** ([Windows: 4 Winsock helpers](./privacy.html)) | No, it can fetch models |
 | CUDA activations for quantized weights | **FP16** | 8-bit (`Q8_1`) |
 | Prompt cache after a restart | `--kv-cache-dir` on macOS and Linux, 21.6× faster than a cold read | `--cache-disk`, experimental |
 | Hardware | Apple Silicon, NVIDIA on Linux or Windows x64 (experimental on Windows) | **Also CPU, AMD, Intel, and Vulkan** |

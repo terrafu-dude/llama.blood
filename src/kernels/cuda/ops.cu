@@ -18,6 +18,7 @@ EMBED(q4_0, Q4_0)
 EMBED(q4_K, Q4_K)
 EMBED(q6_K, Q6_K)
 EMBED(q8_0, Q8_0)
+EMBED(iq3_s, IQ3_S)
 extern "C" __global__ __launch_bounds__(256) void embed_f16(const uint32_t *token, const uint8_t *w,
                                                              float *out, VecParams p, Consts) {
     const uint32_t j = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
@@ -61,12 +62,17 @@ static __device__ __forceinline__ void norm_row(const float4 *x, float4 *x_out, 
     const float4 *wr = (const float4 *)w;
     float4 *o = (float4 *)(out + (size_t)blockIdx.x * p.n_embd);
     for (uint32_t i = threadIdx.x; i < n4; i += 256) {
-        const float4 v = x[i], g = wr[i];
+        // No weight vector: a norm with no learned scale, as Glimmer's post-norms and embedding norm use.
+        const float4 v = x[i], g = w ? wr[i] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
         o[i] = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z, v.w * inv * g.w);
     }
 }
 extern "C" __global__ __launch_bounds__(256) void rms_norm(const float *x, const float *w, float *out, NormParams p, Consts) {
     norm_row((const float4 *)(x + (size_t)blockIdx.x * p.n_embd), nullptr, nullptr, w, out, p);
+}
+// The same with no weight: out = x / sqrt(mean(x^2) + eps). Grid: n; 256.
+extern "C" __global__ __launch_bounds__(256) void rms_norm_now(const float *x, float *out, NormParams p, Consts) {
+    norm_row((const float4 *)(x + (size_t)blockIdx.x * p.n_embd), nullptr, nullptr, nullptr, out, p);
 }
 // x[row] += res[row]; out[row] = rms_norm(x[row]) * w.
 extern "C" __global__ __launch_bounds__(256) void add_rms_norm(float *x, const float *res, const float *w, float *out, NormParams p, Consts) {
@@ -117,15 +123,17 @@ static __device__ __forceinline__ void rope(const float *q_in, float *q_out, con
     q_out[at] = r.x;
     q_out[at + step] = r.y;
 }
-template <bool SPLIT>
+template <bool SPLIT, bool ROTATE = true>
 static __device__ __forceinline__ void store(const float *k, const float *v, __half *k_cache, __half *v_cache, const float *inv_freq,
-                                             const uint32_t *pos, const uint32_t *row_base, const RopeParams &p) {
+                                             const uint32_t *pos, const uint32_t *row_base, const RopeParams &p, uint32_t row_unit) {
     const uint32_t half_d = p.head_dim / 2, x = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (x >= p.n_heads * half_d) return;
     const uint32_t g = x / half_d, i = x % half_d, step = SPLIT ? half_d : 1, d = SPLIT ? i : 2 * i;
     const size_t src = ((size_t)row * p.n_heads + g) * p.head_dim + d;
-    const float2 r = rot_pair(k[src], k[src + step], inv_freq[i], pos[row]);
-    const size_t dst = (size_t)row_base[row] + (size_t)g * p.head_stride + d;
+    // A global Glimmer layer carries no position, so its K is stored as it is.
+    const float2 r = ROTATE ? rot_pair(k[src], k[src + step], inv_freq[i], pos[row])
+                            : make_float2(k[src], k[src + step]);
+    const size_t dst = (size_t)row_base[row] * row_unit + (size_t)g * p.head_stride + d;
     k_cache[dst] = __float2half_rn(r.x);
     k_cache[dst + step] = __float2half_rn(r.y);
     v_cache[dst] = __float2half_rn(v[src]);
@@ -135,10 +143,15 @@ static __device__ __forceinline__ void store(const float *k, const float *v, __h
     extern "C" __global__ __launch_bounds__(64) void rope_q##SUFFIX(const float *q_in, float *q_out,         \
         const float *inv_freq, const uint32_t *pos, RopeParams p, Consts) { rope<SPLIT>(q_in, q_out, inv_freq, pos, p); } \
     extern "C" __global__ __launch_bounds__(64) void kv_store##SUFFIX(const float *k, const float *v, __half *k_cache, \
-        __half *v_cache, const float *inv_freq, const uint32_t *pos, const uint32_t *row_base, RopeParams p, Consts) { \
-        store<SPLIT>(k, v, k_cache, v_cache, inv_freq, pos, row_base, p); }
+        __half *v_cache, const float *inv_freq, const uint32_t *pos, const uint32_t *row_base, RopeParams p, uint32_t row_unit, Consts) { \
+        store<SPLIT>(k, v, k_cache, v_cache, inv_freq, pos, row_base, p, row_unit); }
 ROPE_KERNELS(, false)
 ROPE_KERNELS(_split, true)
+// Unrotated K/V, for the layers that carry no position. Same geometry as kv_store.
+extern "C" __global__ __launch_bounds__(64) void kv_store_nope(const float *k, const float *v, __half *k_cache, __half *v_cache,
+        const float *inv_freq, const uint32_t *pos, const uint32_t *row_base, RopeParams p, uint32_t row_unit, Consts) {
+    store<false, false>(k, v, k_cache, v_cache, inv_freq, pos, row_base, p, row_unit);
+}
 
 // silu(gate) * up, one thread per 4 values.
 extern "C" __global__ __launch_bounds__(256) void swiglu(const float4 *gate, const float4 *up, float4 *out, VecParams p, Consts) {
@@ -147,6 +160,28 @@ extern "C" __global__ __launch_bounds__(256) void swiglu(const float4 *gate, con
     const float4 g = gate[i], u = up[i];
     out[i] = make_float4(g.x / (1.0f + expf(-g.x)) * u.x, g.y / (1.0f + expf(-g.y)) * u.y,
                          g.z / (1.0f + expf(-g.z)) * u.z, g.w / (1.0f + expf(-g.w)) * u.w);
+}
+// out[i] = a[i] * sigmoid(gate[i]), one thread per 4 values.
+extern "C" __global__ __launch_bounds__(256) void sigmoid_mul(const float4 *a, const float4 *gate, float4 *out, VecParams p, Consts) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= p.n / 4) return;
+    const float4 x = a[i], g = gate[i];
+    out[i] = make_float4(x.x / (1.0f + expf(-g.x)), x.y / (1.0f + expf(-g.y)),
+                         x.z / (1.0f + expf(-g.z)), x.w / (1.0f + expf(-g.w)));
+}
+// logits[i] = cap * tanh(logits[i] * scale / cap), or logits[i] *= scale when cap is 0.
+// scale is in p.n_rows bits and cap in p.row_bytes bits. One thread per 4 values.
+extern "C" __global__ __launch_bounds__(256) void logit_softcap(float4 *logits, VecParams p, Consts) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= p.n / 4) return;
+    const float scale = __uint_as_float(p.n_rows), cap = __uint_as_float(p.row_bytes);
+    const float4 v = logits[i];
+    if (cap > 0.0f) {
+        logits[i] = make_float4(cap * tanhf(v.x * scale / cap), cap * tanhf(v.y * scale / cap),
+                                cap * tanhf(v.z * scale / cap), cap * tanhf(v.w * scale / cap));
+    } else {
+        logits[i] = make_float4(v.x * scale, v.y * scale, v.z * scale, v.w * scale);
+    }
 }
 extern "C" __global__ __launch_bounds__(256) void add(const float4 *a, const float4 *b, float4 *out, VecParams p, Consts) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;

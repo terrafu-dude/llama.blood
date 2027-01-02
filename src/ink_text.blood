@@ -71,6 +71,34 @@ priv fn all_have(prompts: [Vec<u32>], i: u64) -> bool {
     true
 }
 
+/// Whether `path` is a directory, following a symlink to one: model directories are often linked, not moved.
+pub fn ink_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+/// The tokenizer file of an Inkling 2 model directory. A directory without one is a common mistake (the GGUF loader
+/// would just open and map the directory), so it is named before any weights are read.
+pub fn ink_tok_path(dir: str) -> str needs { std.sys.Fs } fails { GpuError } {
+    let path = "$dir/tokenizer.json"
+    let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !there {
+        fail GpuError { message: "$dir is a directory with no tokenizer.json: pass a .gguf model file, or an Inkling 2 model directory" }
+    }
+    path
+}
+
+/// Whether the command goes through the Inkling 2 path: `--inkling` was given, or the command takes a model and MODEL is
+/// a directory, which only an Inkling 2 model is. Without this a model directory reaches the GGUF loader, which opens and
+/// maps it and fails with ENODEV.
+pub fn inkling_route(args: [str], flag: bool) -> bool needs { std.sys.Fs } {
+    if flag { return true }
+    if args.len() < 2 { return false }
+    let c = args[0]
+    let takes_model = c == "info" || c == "tokenize" || c == "generate" || c == "agents" || c == "jobs"
+    takes_model && ink_dir(args[1])
+}
+
 priv fn write_text(text: str) needs { std.sys.Stdio } fails { GpuError } {
     try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" } }
 }
@@ -107,7 +135,7 @@ pub fn ink_text(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
     let n = std.num.parse_u32(count) catch { _ => fail GpuError { message: "-n wants a number, got $count" } }
     let draw = InkDraw.of(sf.params(false)?)?
     let (spec, drafter) = ink_spec_flags(args[1], given.get("--spec") ?? "", given.get("--drafter") ?? "", given.get("--ze-mode") ?? "")?
-    let tok = Tokenizer.from_json("${args[1]}/tokenizer.json")?
+    let tok = Tokenizer.from_json(ink_tok_path(args[1])?)?
     let prompts: Vec<Vec<u32>> = []
     if many {
         // Whole prompts are encoded, so that the tokens where the texts meet are those of the joined text.

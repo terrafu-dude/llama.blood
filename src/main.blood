@@ -1,5 +1,5 @@
 /// Command line entry. `blood_cpp selfcheck` prints Metal and shader errors in full; `blood_cpp info MODEL` prints the model config;
-/// `blood_cpp tokenize MODEL FILE` prints the token IDs of a text file;
+/// a MODEL that is a directory is an Inkling 2 model, and needs no `--inkling`; `blood_cpp tokenize MODEL FILE` prints the token IDs of a text file;
 /// `blood_cpp generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [SAMPLING] [--ignore-eos] [--json]` streams
 /// tokens as they come, greedy unless `--chat` or a sampling flag is given;
 /// `blood_cpp agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]` runs 1 to 16 agents on one shared prefix;
@@ -33,7 +33,7 @@ priv const INK_TOKENIZE_USAGE: str = "usage: blood_cpp tokenize MODEL_DIR FILE -
 /// Prints the token IDs of a file for Inkling 2. With a list of texts or chats it prints one list per entry.
 priv fn ink_tokenize(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { GpuError } {
     if args.len() < 3 || args.len() > 4 { fail GpuError { message: INK_TOKENIZE_USAGE } }
-    let tok = Tokenizer.from_json("${args[1]}/tokenizer.json")?
+    let tok = Tokenizer.from_json(ink_tok_path(args[1])?)?
     let text = read_file(args[2])?
     if args.len() == 3 {
         out("${json_ids(tok.encode(text, false))}\n")?
@@ -197,47 +197,94 @@ priv struct GenArgs {
     have_system: bool
     template: str
     no_think: bool
+    draft: Option<u32>
+    draft_model: str
+    draft_p_min: f32
     sp: SampleParams
 }
 
-/// Decodes up to `n` tokens after the prompt and writes each one as it arrives. The prompt minus
-/// its last token is prefilled; the last token is the first decode step's input (PLAN.md section 7, M4).
-/// Plain greedy parameters take the GPU argmax and read no logits back.
-priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
-    let g = Gpu.open()?
-    let m = Model.open(g, a.model)?
-    let tok = Tokenizer.from_head(m.head)?
-    tok.check_model(m.config.n_vocab)?
-    let text = if a.have_prompt { a.prompt.clone() } else { read_file(a.file)? }
-    let ids: Vec<u32> = []
-    if a.chat {
-        let style = chat_style_for(m.head, a.template)?
-        let msgs: Vec<ChatMsg> = []
-        if a.have_system { msgs.push(ChatMsg { role: ChatRole.System, text: a.system.clone() }) }
-        msgs.push(ChatMsg { role: ChatRole.User, text: text })
-        ids = chat_encode(tok, style, msgs)?
-        if a.no_think { chat_no_think(tok, style, mut ids)? }
-    } else {
-        ids = tok.encode(text, tok.add_bos)
+@derive(Copy)
+priv struct SpecStats { rounds: u64, drafted: u64, accepted: u64, max_batch: u64 }
+
+priv struct GenOutput {
+    tokens: Vec<u32>
+    decoder: Utf8Decoder
+    json: bool
+}
+
+priv fn GenOutput.emit(mut output: GenOutput, tok: Tokenizer, id: u32) needs { std.sys.Stdio } fails { GpuError } {
+    output.tokens.push(id)
+    if !output.json { out(output.decoder.push(tok.token_bytes(id)))? }
+}
+
+priv fn prefill_with_drafter(mut gr: Graph, mut df: DFlash, tokens: [u32]) needs { GpuSys } fails { GpuError } {
+    let i: u64 = 0
+    while i < tokens.len() {
+        let end = std.num.min(tokens.len(), i + PREFILL_CHUNK.to_u64())
+        let pos0 = gr.prefix_len
+        gr.prefill_one_chunk(tokens[i..end])?
+        df.inject(gr.tap_buffer()?, pos0, (end - i).to_u32())?
+        i = end
     }
-    let np = ids.len()
-    if np == 0 { fail GpuError { message: "the prompt has no tokens" } }
-    let n = a.n
-    m.config.check_context(np, n)?
-    let sampling = !a.sp.is_plain_greedy()
-    let sampler = Sampler.new(a.sp)
-    if sampling { for t in ids { sampler.accept(t) } }
-    let gr = Graph.open(g, m, (np - 1).to_u32(), n + 1, 1)?
-    gr.set_eog(tok.eog)?
-    let t0 = std.perf.now_ns()
-    gr.prefill(ids[0..np - 1])?
-    let t1 = std.perf.now_ns()
-    let generated: Vec<u32> = []
-    let dec = Utf8Decoder.new()
-    let cur = ids[np - 1]
+}
+
+priv fn decode_spec(a: GenArgs, tok: Tokenizer, mut gr: Graph, mut drafter: Option<DFlash>, prompt: [u32], width: u32,
+    mut output: GenOutput) -> SpecStats needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    let stats = SpecStats { rounds: 0, drafted: 0, accepted: 0, max_batch: 0 }
+    let history = prompt.to_vec()
+    let cur = prompt[prompt.len() - 1]
+    while output.tokens.len() < a.n.to_u64() {
+        let before = output.tokens.len()
+        let max_draft = std.num.min(width.to_u64(), a.n.to_u64() - before - 1)
+        let pos0 = gr.prefix_len
+        let guesses = if std.mem.take(mut drafter) is .Some(df) {
+            let ids = if before == 0 { [] } else { df.draft(cur, pos0, max_draft.to_u32(), a.draft_p_min)? }
+            drafter = .Some(move df)
+            ids
+        } else {
+            ngram_draft(history, max_draft)
+        }
+        let batch: Vec<u32> = [cur]
+        for id in guesses { batch.push(id) }
+        let predicted = gr.verify_step(batch)?
+        stats.rounds += 1
+        stats.drafted += guesses.len()
+        stats.max_batch = std.num.max(stats.max_batch, batch.len())
+
+        let stopped = false
+        for i in 0u64..predicted.len() {
+            let t = predicted[i]
+            if tok.is_eog(t) {
+                stopped = true
+                break
+            }
+            history.push(t)
+            output.emit(tok, t)?
+            cur = t
+            if i == guesses.len() || t != guesses[i] { break }
+            stats.accepted += 1
+        }
+
+        let consumed = (output.tokens.len() - before).to_u32()
+        gr.advance_prefix(consumed)?
+        if stopped || output.tokens.len() == a.n.to_u64() { break }
+        if std.mem.take(mut drafter) is .Some(df) {
+            df.inject(gr.tap_buffer()?, pos0, consumed)?
+            drafter = .Some(move df)
+        }
+    }
+    stats
+}
+
+/// Plain greedy parameters take the GPU argmax and read no logits back.
+priv fn decode_plain(a: GenArgs, tok: Tokenizer, mut gr: Graph, prompt: [u32], mut sampler: Sampler,
+    mut output: GenOutput) -> u64 needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    let last = prompt.len() - 1
+    let cur = prompt[last]
+    let sampling = !sampler.params.is_plain_greedy()
     let steps: u64 = 0
-    for s in 0u32..n {
-        let pos = (np - 1).to_u32() + s
+    for s in 0u32..a.n {
+        let pos = last.to_u32() + s
         let t: u32 = 0
         if sampling {
             let _argmax = gr.decode_step([cur], [pos], [s + 1], 1)?
@@ -250,26 +297,112 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
         }
         steps += 1
         if !a.ignore_eos && tok.is_eog(t) { break }
-        generated.push(t)
-        if !a.json { out(dec.push(tok.token_bytes(t)))? }
+        output.emit(tok, t)?
         cur = t
     }
-    let t2 = std.perf.now_ns()
-    if a.json {
-        out("{\"prompt_ids\": ${json_ids(ids)}, \"tokens\": ${json_ids(generated)}, \"prefill_ms\": ${ms(t1 - t0)}, \"decode_ms\": ${ms(t2 - t1)}}\n")?
+    steps
+}
+
+priv fn encode_prompt(a: GenArgs, tok: Tokenizer, head: [u8]) -> Vec<u32> needs { std.sys.Fs } fails { GpuError } {
+    let text = if a.have_prompt { a.prompt.clone() } else { read_file(a.file)? }
+    if !a.chat { return tok.encode(text, tok.add_bos) }
+    let style = chat_style_for(head, a.template)?
+    let msgs: Vec<ChatMsg> = []
+    if a.have_system { msgs.push(ChatMsg { role: ChatRole.System, text: a.system.clone() }) }
+    msgs.push(ChatMsg { role: ChatRole.User, text: text })
+    let ids = chat_encode(tok, style, msgs)?
+    if a.no_think { chat_no_think(tok, style, mut ids)? }
+    ids
+}
+
+/// Decodes up to `n` tokens after the prompt and writes each one as it arrives. The prompt minus
+/// its last token is prefilled; the last token is the first decode step's input (PLAN.md section 7, M4).
+priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let g = Gpu.open()?
+    let m = Model.open(g, a.model)?
+    let tok = Tokenizer.from_head(m.head)?
+    tok.check_model(m.config.n_vocab)?
+    let ids = encode_prompt(a, tok, m.head)?
+    let np = ids.len()
+    if np == 0 { fail GpuError { message: "the prompt has no tokens" } }
+    let n = a.n
+    m.config.check_context(np, n)?
+    let sampling = !a.sp.is_plain_greedy()
+    let sampler = Sampler.new(a.sp)
+    if sampling { for t in ids { sampler.accept(t) } }
+    let requested = a.draft ?? (if a.draft_model.is_empty() { 0u32 } else { SPEC_MAX_DRAFT })
+    let width = if !sampling && !a.ignore_eos && n > 0 { requested } else { 0u32 }
+    let prefix = np - 1 + (if width == 0 { 0u64 } else { n.to_u64() })
+    if prefix > std.u32.MAX.to_u64() { fail GpuError { message: "requested context exceeds the graph index limit" } }
+    let gr = Graph.open(g, m, prefix.to_u32(), if width == 0 { n + 1 } else { 1u32 }, 1)?
+    if width > 0 && !gr.supports_speculation() { fail GpuError { message: "GGUF speculation requires the Vulkan backend" } }
+    gr.set_eog(tok.eog)?
+    let drafter: Option<DFlash> = if width > 0 && !a.draft_model.is_empty() {
+        let dfm = DFlashModel.open(g, a.draft_model, m.config)?
+        .Some(DFlash.open(move dfm, mut gr)?)
     } else {
-        out("${dec.finish()}\n")?
+        .None
     }
-    std.sys.Stdio.eprintln("prompt $np tokens, prefill ${ms(t1 - t0)} ms, decode ${generated.len()} tokens in ${ms(t2 - t1)} ms, ${per_sec(steps, t2 - t1)} tok/s")
+
+    let t0 = std.perf.now_ns()
+    if std.mem.take(mut drafter) is .Some(df) {
+        prefill_with_drafter(mut gr, mut df, ids[0..np - 1])?
+        drafter = .Some(move df)
+    } else {
+        gr.prefill(ids[0..np - 1])?
+    }
+    let t1 = std.perf.now_ns()
+    let output = GenOutput { tokens: [], decoder: Utf8Decoder.new(), json: a.json }
+    let steps: u64 = 0
+    let stats: Option<SpecStats> = if width > 0 {
+        let spec = decode_spec(a, tok, mut gr, mut drafter, ids, width, mut output)?
+        steps = output.tokens.len()
+        .Some(spec)
+    } else {
+        steps = decode_plain(a, tok, mut gr, ids, mut sampler, mut output)?
+        .None
+    }
+    let t2 = std.perf.now_ns()
+    if output.json {
+        out("{\"prompt_ids\": ${json_ids(ids)}, \"tokens\": ${json_ids(output.tokens)}, \"prefill_ms\": ${ms(t1 - t0)}, \"decode_ms\": ${ms(t2 - t1)}}\n")?
+    } else {
+        out("${output.decoder.finish()}\n")?
+    }
+    std.sys.Stdio.eprintln("prompt $np tokens, prefill ${ms(t1 - t0)} ms, decode ${output.tokens.len()} tokens in ${ms(t2 - t1)} ms, ${per_sec(steps, t2 - t1)} tok/s")
+    if stats is .Some(s) {
+        std.sys.Stdio.eprintln("speculation: ${s.rounds} rounds, accepted ${s.accepted}/${s.drafted} drafts, max verify batch ${s.max_batch}")
+    }
+}
+
+priv const DRAFT_USAGE: str = "[--draft N] [--draft-model GGUF] [--draft-p-min P]"
+
+/// Applies a drafting flag and reports whether it was recognized.
+priv fn GenArgs.take_draft(mut a: GenArgs, flag: str, value: str) -> bool fails { GpuError } {
+    match flag {
+        "--draft" => {
+            let draft = flag_u32(flag, value)?
+            if draft > SPEC_MAX_DRAFT { fail GpuError { message: "--draft must be from 0 to $SPEC_MAX_DRAFT" } }
+            a.draft = .Some(draft)
+        }
+        "--draft-model" => { a.draft_model = value.clone() }
+        "--draft-p-min" => {
+            let p = flag_f32(flag, value)?
+            if p < 0.0f32 || p > 1.0f32 { fail GpuError { message: "--draft-p-min must be from 0 to 1" } }
+            a.draft_p_min = p
+        }
+        _ => { return false }
+    }
+    true
 }
 
 /// Parses `generate` flags, in any order after MODEL.
 priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
-    let usage = "usage: blood_cpp generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template $CHAT_TEMPLATE_NAMES] [--no-think] $SAMPLE_USAGE [--ignore-eos] [--json]\n  Greedy unless --chat or a sampling flag is given; then llama.cpp's defaults apply (temp 0.8, top-k 40, top-p 0.95, min-p 0.05).\n  --no-think makes Qwen3 answer without thinking first.\n  --top-k 0 keeps the whole vocabulary and costs about 13 ms per token."
+    let usage = "usage: blood_cpp generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template $CHAT_TEMPLATE_NAMES] [--no-think] $SAMPLE_USAGE $DRAFT_USAGE [--ignore-eos] [--json]\n  Greedy unless --chat or a sampling flag is given; then llama.cpp's defaults apply (temp 0.8, top-k 40, top-p 0.95, min-p 0.05).\n  --no-think makes Qwen3 answer without thinking first.\n  On Vulkan, --draft N guesses up to $SPEC_MAX_DRAFT tokens by n-gram or with a DFlash2 GGUF.\n  Drafting is off by default ($SPEC_MAX_DRAFT with --draft-model); --draft 0 turns it off.\n  Drafting requires plain greedy decoding without --ignore-eos.\n  --draft-p-min sets the DFlash2 confidence cutoff from 0 to 1.\n  --top-k 0 keeps the whole vocabulary and costs about 13 ms per token."
     if args.len() < 2 { fail GpuError { message: usage } }
     let ga = GenArgs {
         model: args[1].clone(), file: "", prompt: "", have_prompt: false, n: 0, ignore_eos: false, json: false,
         chat: false, system: "", have_system: false, template: "", no_think: false, sp: SampleParams.greedy(),
+        draft: .None, draft_model: "", draft_p_min: 0.0f32,
     }
     let sf = SampleFlags.new(llama_defaults())
     let have_n = false
@@ -277,27 +410,39 @@ priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
     let i: u64 = 2
     while i < args.len() {
         let f = args[i].clone()
-        if f == "--ignore-eos" { ga.ignore_eos = true } else if f == "--json" { ga.json = true } else if f == "--chat" { ga.chat = true } else if f == "--no-think" { ga.no_think = true } else if i + 1 < args.len() {
-            let v = args[i + 1].clone()
-            if f == "--file" {
-                ga.file = v
-            } else if f == "--prompt" {
-                ga.prompt = v
-                ga.have_prompt = true
-            } else if f == "--system" {
-                ga.system = v
-                ga.have_system = true
-            } else if f == "--chat-template" {
-                ga.template = v
-                have_template = true
-            } else if f == "-n" {
-                ga.n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
-                have_n = true
-            } else if !sf.take(f, v)? {
-                fail GpuError { message: usage }
+        match f {
+            "--ignore-eos" => { ga.ignore_eos = true }
+            "--json" => { ga.json = true }
+            "--chat" => { ga.chat = true }
+            "--no-think" => { ga.no_think = true }
+            _ => {
+                i += 1
+                if i == args.len() { fail GpuError { message: usage } }
+                let v = args[i].clone()
+                match f {
+                    "--file" => { ga.file = v }
+                    "--prompt" => {
+                        ga.prompt = v
+                        ga.have_prompt = true
+                    }
+                    "--system" => {
+                        ga.system = v
+                        ga.have_system = true
+                    }
+                    "--chat-template" => {
+                        ga.template = v
+                        have_template = true
+                    }
+                    "-n" => {
+                        ga.n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
+                        have_n = true
+                    }
+                    _ => {
+                        if !ga.take_draft(f, v)? && !sf.take(f, v)? { fail GpuError { message: usage } }
+                    }
+                }
             }
-            i += 1
-        } else { fail GpuError { message: usage } }
+        }
         i += 1
     }
     if (ga.file == "") == !ga.have_prompt || !have_n { fail GpuError { message: usage } }
@@ -391,11 +536,13 @@ priv fn agents_cmd(args: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio,
 /// The release version of both binaries.
 pub const VERSION: str = "1.0.0"
 
-priv const USAGE: str = "usage: blood_cpp COMMAND\n  selfcheck                  open the GPU and check the kernels\n  info MODEL                 print the model config and tensors\n  tokenize MODEL FILE        print the token IDs of a text file\n  generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template NAME] [--no-think] [SAMPLING] [--ignore-eos] [--json]\n  agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]\n  info MODEL_DIR --inkling   the same for Inkling 2 Mini, and also:\n  tokenize MODEL_DIR FILE --inkling\n  generate MODEL_DIR (--file PROMPT | --prompt TEXT) -n N --inkling [--chat [--system TEXT] [--effort LEVEL]] [SPEC] [SAMPLING] [--kv-cache-dir DIR] [--json]\n  agents MODEL_DIR --prefix FILE --suffixes FILE -n N --inkling [SPEC] [SAMPLING] [--kv-cache-dir DIR] [--json]\n  jobs MODEL_DIR JOBS.json OUT_DIR --inkling   run checks and benchmarks on token IDs\n  -h, --help                 print this text\n  -V, --version              print the version\nSPEC (speculative decoding, for Inkling 2 Mini): $INK_SPEC_USAGE\nSAMPLING:"
+priv const USAGE: str = "usage: blood_cpp COMMAND\n  selfcheck                  open the GPU and check the kernels\n  info MODEL                 print the model config and tensors\n  tokenize MODEL FILE        print the token IDs of a text file\n  generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template NAME] [--no-think] [SAMPLING] $DRAFT_USAGE [--ignore-eos] [--json]\n  agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]\n  A MODEL that is a directory is an Inkling 2 Mini model, and needs no --inkling; --inkling works with all of these too:\n  info MODEL_DIR --inkling   the same for Inkling 2 Mini, and also:\n  tokenize MODEL_DIR FILE --inkling\n  generate MODEL_DIR (--file PROMPT | --prompt TEXT) -n N --inkling [--chat [--system TEXT] [--effort LEVEL]] [SPEC] [SAMPLING] [--kv-cache-dir DIR] [--json]\n  agents MODEL_DIR --prefix FILE --suffixes FILE -n N --inkling [SPEC] [SAMPLING] [--kv-cache-dir DIR] [--json]\n  jobs MODEL_DIR JOBS.json OUT_DIR --inkling   run checks and benchmarks on token IDs\n  -h, --help                 print this text\n  -V, --version              print the version\nSPEC (speculative decoding, for Inkling 2 Mini): $INK_SPEC_USAGE\nSAMPLING:"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Signals } {
     let args = std.os.args()
-    let inkling = take_inkling(mut args)
+    let flag = take_inkling(mut args)
+    // A model directory is an Inkling 2 model, so a directory MODEL needs no `--inkling`.
+    let inkling = inkling_route(args, flag)
     let command = if args.len() > 0 { args[0].clone() } else { "" }
     provide { GpuSys } {
         try {

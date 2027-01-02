@@ -29,7 +29,7 @@ priv fn dump(b: bcpp.Buf, len: u64, path: str) needs { bcpp.GpuSys, std.sys.Fs }
 /// The Qwen3 kernels. DIR/params.bin holds u32 words: n, H, G, D, then what NAME needs.
 ///   rope_q_split    q.bin f32 [n, H, D], inv_freq.bin, pos.bin -> out.bin
 ///   kv_store_split  words 4 to 6: head_stride, layer offset in bytes, cache bytes. k.bin and v.bin
-///                   f32 [n, G, D], kc.bin and vc.bin half, inv_freq.bin, pos.bin, row_base.bin
+///                   f32 [n, G, D], kc.bin and vc.bin half, inv_freq.bin, pos.bin, row_base.bin (in rows of D)
 ///                   -> kc_out.bin and vc_out.bin, the whole caches
 ///   rms_norm_heads  word 4: eps bits. q.bin f32 [n, H, D], w.bin f32 [D] -> out.bin, normed in place
 ///                   as n * H rows of width D
@@ -71,7 +71,7 @@ priv fn run_qwen(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { 
     let base = load(g, "$dir/row_base.bin")?
     let off = w[5].to_u64()
     let e = g.begin()?
-    p.enc_kv_store(e, s, k, v, bcpp.At { buf: kc.buf, off: off }, bcpp.At { buf: vc.buf, off: off }, inv, pos, base, n, w[4])?
+    p.enc_kv_store_unit(e, s, k, v, bcpp.At { buf: kc.buf, off: off }, bcpp.At { buf: vc.buf, off: off }, inv, pos, base, n, w[4], s.head_dim)?
     finish(e)?
     dump(kc.buf, w[6].to_u64(), "$dir/kc_out.bin")?
     dump(vc.buf, w[6].to_u64(), "$dir/vc_out.bin")?

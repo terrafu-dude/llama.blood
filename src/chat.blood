@@ -13,6 +13,7 @@ pub enum ChatStyle {
     Mistral
     /// Inkling 2, which ink_chat.blood writes.
     Inkling
+    Glimmer
 }
 
 @derive(Copy, Eq)
@@ -30,7 +31,7 @@ pub struct ChatCall {
     pub args: str
 }
 
-/// `thinking` is the reasoning of an assistant message, and `name` the tool that a tool message comes from. Only Inkling 2 reads them.
+/// `thinking` is the reasoning of an assistant message, and `name` the tool that a tool message comes from. Inkling 2 and Glimmer read them.
 pub struct ChatMsg {
     pub role: ChatRole
     pub text: str
@@ -40,13 +41,16 @@ pub struct ChatMsg {
 }
 
 /// What `--chat-template` accepts.
-pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma|mistral"
+pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma|mistral|glimmer"
 
 /// Picks a style from the text of `tokenizer.chat_template`.
 pub fn chat_style(template: str) -> Option<ChatStyle> {
     if template.contains("<|start_header_id|>") { return .Some(ChatStyle.Llama3) }
     if template.contains("<|im_start|>") { return .Some(ChatStyle.ChatMl) }
     if template.contains("<start_of_turn>") { return .Some(ChatStyle.Gemma) }
+    if template.contains("<|start|>system<|message|>") || template.contains("<atem:function_calls>") {
+        return .Some(ChatStyle.Glimmer)
+    }
     // Other Mistral templates put spaces around [INST] or use [SYSTEM_PROMPT], which gives other tokens.
     if template.contains("\"[INST]\"") && !template.contains("[SYSTEM_PROMPT]") { return .Some(ChatStyle.Mistral) }
     .None
@@ -58,6 +62,7 @@ pub fn chat_style_named(name: str) -> Option<ChatStyle> {
     if name == "chatml" { return .Some(ChatStyle.ChatMl) }
     if name == "gemma" { return .Some(ChatStyle.Gemma) }
     if name == "mistral" { return .Some(ChatStyle.Mistral) }
+    if name == "glimmer" { return .Some(ChatStyle.Glimmer) }
     .None
 }
 
@@ -135,9 +140,244 @@ pub fn chat_no_think(tok: Tokenizer, style: ChatStyle, mut ids: Vec<u32>) fails 
 /// A string as a JSON string literal.
 priv fn json_quote(s: str) -> str { std.json.encode<str>(s) }
 
+/// `v` as Python's `json.dumps` writes it, which is what chat templates use: on one line when
+/// `indent` is 0, else indented by `indent` spaces per level.
+pub fn chat_json(v: std.json.Value, indent: u64) -> str {
+    let out: str = ""
+    put_json(v, indent, 0, mut out)
+    out
+}
+
+priv fn put_line(indent: u64, depth: u64, mut out: str) {
+    if indent == 0 { return }
+    out.push("\n")
+    for _i in 0u64..indent * depth { out.push(" ") }
+}
+
+priv fn put_json(v: std.json.Value, indent: u64, depth: u64, mut out: str) {
+    let sep: str = if indent == 0 { ", " } else { "," }
+    match v {
+        .List { items } => {
+            if items.len() == 0 { out.push("[]"); return }
+            out.push("[")
+            for i in 0u64..items.len() {
+                if i > 0 { out.push(sep) }
+                put_line(indent, depth + 1, mut out)
+                put_json(items[i], indent, depth + 1, mut out)
+            }
+            put_line(indent, depth, mut out)
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            if keys.len() == 0 { out.push("{}"); return }
+            out.push("{")
+            for i in 0u64..keys.len() {
+                if i > 0 { out.push(sep) }
+                put_line(indent, depth + 1, mut out)
+                out.push(std.json.encode<str>(keys[i]))
+                out.push(": ")
+                put_json(values[i], indent, depth + 1, mut out)
+            }
+            put_line(indent, depth, mut out)
+            out.push("}")
+        }
+        _ => out.push(v.encode())
+    }
+}
+
 /// Prompt tokens for `msgs`, ending where the assistant starts to write.
 pub fn chat_encode(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg]) -> Vec<u32> fails { GpuError } {
     chat_encode_tools(tok, style, msgs, [])?
+}
+
+/// Escapes control tokens and bare media tags in Glimmer user/system text.
+priv fn glimmer_esc(s: str) -> str {
+    s.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+}
+
+priv fn glimmer_esc_header(s: str) -> str {
+    glimmer_esc(s).replace("\r", " ").replace("\n", " ")
+}
+
+priv fn glimmer_esc_attr(s: str) -> str {
+    glimmer_esc_header(s)
+        .replace("&", "&amp;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+}
+
+pub fn glimmer_strength(effort: str) -> str fails { GpuError } {
+    match effort {
+        "" | "high" => "256"
+        "low" => "8"
+        "medium" => "32"
+        "xhigh" => "512"
+        _ => fail GpuError { message: "unsupported reasoning_effort '$effort', want low, medium, high, or xhigh" }
+    }
+}
+
+/// Renders one tool call as `<atem:function_calls>...</atem:function_calls>`.
+priv fn glimmer_render_atem(call: ChatCall) -> str {
+    let out = "<atem:function_calls>\n<atem:invoke name=\"${glimmer_esc_attr(call.name)}\">\n"
+    if (try std.json.Value.parse(call.args)) is .Ok(v) {
+        if v is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                out.push("<atem:parameter name=\"${glimmer_esc_attr(keys[i])}\">")
+                let value = values[i].as_str() ?? chat_json(values[i], 0)
+                out.push(glimmer_esc(value))
+                out.push("</atem:parameter>\n")
+            }
+        }
+    }
+    out.push("</atem:invoke>\n</atem:function_calls>")
+    out
+}
+
+/// Formats one Glimmer function schema line from an OpenAI function tool JSON string.
+priv fn glimmer_tool_line(tool_json: str) -> (str, str) {
+    let name: str = ""
+    let desc: str = ""
+    let params_str: str = "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}"
+    if (try std.json.Value.parse(tool_json)) is .Ok(v) {
+        let fn_v = if v.get_view("function") is .Some(f) { f.to_owned() } else { v }
+        if fn_v.get_view("name") is .Some(nv) { name = nv.as_str() ?? "" }
+        if fn_v.get_view("description") is .Some(dv) { desc = dv.as_str() ?? "" }
+        if fn_v.get_view("parameters") is .Some(pv) {
+            let p_own = pv.to_owned()
+            if p_own is .Object { keys, .. } {
+                if keys.len() > 0 {
+                    let enc = chat_json(p_own, 0)
+                    let has_ap = p_own.get_view("additionalProperties") is .Some(_)
+                    if !has_ap && enc.ends_with("}") {
+                        params_str = "${enc[0..enc.len() - 1]}, \"additionalProperties\": false}"
+                    } else {
+                        params_str = enc
+                    }
+                }
+            }
+        }
+    }
+    let line = "\n{\"name\": ${glimmer_esc(json_quote(name))}, \"description\": ${glimmer_esc(json_quote(desc))}, \"parameters\": ${glimmer_esc(params_str)}}"
+    (name, line)
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+priv fn glimmer_system_text(instructions: str, tools: [str], strength: str) -> str {
+    let sys: str = "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28."
+    if !instructions.is_empty() {
+        sys.push("\n\n")
+        sys.push(instructions)
+    }
+    let first_tool: str = ""
+    if tools.len() > 0 {
+        sys.push("\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\n")
+        sys.push("You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n")
+        sys.push("<atem:function_calls>\n<atem:invoke name=\"$$FUNCTION_NAME\">\n<atem:parameter name=\"$$PARAMETER_NAME\">$$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n")
+        sys.push("String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n")
+        sys.push("Here are the functions available in JSONSchema format:\n")
+        sys.push("// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas")
+        for t in tools {
+            let (tname, tline) = glimmer_tool_line(t)
+            if first_tool.is_empty() { first_tool = tname }
+            sys.push(tline)
+        }
+        sys.push("\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n")
+        sys.push("(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n")
+        sys.push("to=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n")
+        sys.push("to=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n")
+        sys.push("Tool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.")
+    }
+    if !ascii_lower(instructions).contains("reasoning strength:") {
+        sys.push("\n\nReasoning strength: $strength.")
+    }
+    sys.push("\n\nUse the appropriate recipient for each message:\n\n")
+    sys.push("- \"self\": private reasoning and tool planning.\n")
+    sys.push("- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n")
+    let recips: str = "\"self\", \"commentary\""
+    if tools.len() > 0 {
+        sys.push("- \"tool\" or \"[tool name]\": the name of the tool to call.\n")
+        recips.push(", \"[func_name] (e.g., ${glimmer_esc_header(first_tool)})\"")
+    }
+    sys.push("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n")
+    sys.push("\n# Valid recipients: $recips, \"user\".")
+    sys
+}
+
+priv fn glimmer_emit_block(mut b: ChatBuf, tok: Tokenizer, hdr: str, body: str, end_tok: str) fails { GpuError } {
+    b.mark(tok, "<|start|>")?
+    b.text(hdr)
+    b.mark(tok, "<|message|>")?
+    b.text(body)
+    b.mark(tok, end_tok)?
+}
+
+priv fn glimmer_emit_assistant(mut b: ChatBuf, tok: Tokenizer, m: ChatMsg, end_tok: str) fails { GpuError } {
+    if !m.thinking.is_empty() {
+        glimmer_emit_block(mut b, tok, "assistant to=self", glimmer_esc(m.thinking), "<|eom|>")?
+    }
+    let body = glimmer_esc(m.text)
+    if m.calls.len() > 0 {
+        if !body.is_empty() {
+            glimmer_emit_block(mut b, tok, "assistant to=commentary", body, "<|eom|>")?
+        }
+        for k in 0u64..m.calls.len() {
+            let et = if k + 1 < m.calls.len() { "<|eom|>" } else { end_tok }
+            glimmer_emit_block(mut b, tok, "assistant to=${glimmer_esc_header(m.calls[k].name)}", glimmer_render_atem(m.calls[k]), et)?
+        }
+    } else if !body.is_empty() || m.thinking.is_empty() {
+        glimmer_emit_block(mut b, tok, "assistant to=user", body, "<|eot|>")?
+    }
+}
+
+/// Encodes a conversation with explicit `reasoning_effort` (used by Muse Glimmer).
+pub fn chat_encode_glimmer(tok: Tokenizer, msgs: [ChatMsg], tools: [str], effort: str) -> Vec<u32> fails { GpuError } {
+    let strength = glimmer_strength(effort)?
+    let b = ChatBuf { ids: [], plain: "" }
+    b.ids.push(tok.bos)
+
+    let instructions: str = ""
+    let start: u64 = 0
+    if msgs.len() > 0 && msgs[0].role == ChatRole.System {
+        instructions = glimmer_esc(msgs[0].text)
+            .replace("Reasoning effort", "Reasoning strength")
+            .replace("Reasoning Effort", "Reasoning Strength")
+            .replace("reasoning effort", "reasoning strength")
+            .replace("REASONING EFFORT", "REASONING STRENGTH")
+        start = 1
+    }
+    let sys = glimmer_system_text(instructions, tools, strength)
+    glimmer_emit_block(mut b, tok, "system", sys, "<|eot|>")?
+
+    for i in start..msgs.len() {
+        let m = msgs[i]
+        let same_next = i + 1 < msgs.len() && msgs[i + 1].role == m.role
+        let end_tok: str = if same_next { "<|eom|>" } else { "<|eot|>" }
+        match m.role {
+            .System => glimmer_emit_block(mut b, tok, "system", glimmer_esc(m.text), "<|eot|>")?
+            .User => glimmer_emit_block(mut b, tok, "user", glimmer_esc(m.text), "<|eot|>")?
+            .Tool => {
+                if m.name.is_empty() { fail GpuError { message: "Glimmer tool message needs a name or a matching tool_call_id" } }
+                let tn = m.name
+                let body = "<tool_output name=\"${glimmer_esc_attr(tn)}\">\n${glimmer_esc(m.text)}\n</tool_output>"
+                glimmer_emit_block(mut b, tok, "tool ${glimmer_esc_header(tn)}", body, "<|eot|>")?
+            }
+            .Assistant => glimmer_emit_assistant(mut b, tok, m, end_tok)?
+        }
+    }
+    b.mark(tok, "<|start|>")?
+    b.text("assistant")
+    b.flush(tok)
+    b.ids
 }
 
 /// The text before the tool list in a Qwen3 system message.
@@ -300,6 +540,7 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
             b.mark(tok, "<start_of_turn>")?
             b.text("model\n")
         }
+        .Glimmer => return chat_encode_glimmer(tok, msgs, tools, "")?
         .Mistral => {
             if tools.len() > 0 { fail GpuError { message: "tool calling needs a Llama 3 or Qwen3 model" } }
             b.ids.push(tok.bos)

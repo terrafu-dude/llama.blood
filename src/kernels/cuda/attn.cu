@@ -43,7 +43,8 @@ static __device__ __forceinline__ float group_sum(float v) {
     return v;
 }
 
-// B * R rows of D columns, T threads. Row r sees tokens 0 to seen(r % B) - 1, all below `total`. When it
+// B * R rows of D columns, T threads. Row r sees tokens seen(r % B).x to seen(r % B).y - 1, all below `total`; a layer with a sliding
+// window sets x, others 0. When it
 // sees none, its q is not read, because it can lie past the last query. store(r, c, o, m, z) gets the sum
 // o = Σ w * v of column c, with w = exp(score - m) and z = Σ w.
 template <uint32_t B, uint32_t R, uint32_t D, uint32_t T, class Seen, class Store>
@@ -63,7 +64,8 @@ static __device__ __forceinline__ void attend(const float *q, const __half *k, c
     for (uint32_t first = 0; first < M; first += 8 * N) {
         for (uint32_t i = tid; i < 8 * N * D; i += T) {
             const uint32_t r = first + i / D, c = i % D;
-            split(r < M && seen(r % B) > 0 ? q[(size_t)attn_row(r, B, heads) * D + c] : 0.0f, qs[0][i / D][q_at(i / D, c)], qs[1][i / D][q_at(i / D, c)]);
+            const uint2 span = seen(r % B);
+            split(r < M && span.y > span.x ? q[(size_t)attn_row(r, B, heads) * D + c] : 0.0f, qs[0][i / D][q_at(i / D, c)], qs[1][i / D][q_at(i / D, c)]);
         }
         float o[DT][N][4] = {}, m[N][2], z[N][2] = {};
 #pragma unroll
@@ -123,12 +125,14 @@ static __device__ __forceinline__ void attend(const float *q, const __half *k, c
             for (uint32_t n = 0; n < N; n++) {
 #pragma unroll
                 for (uint32_t e = 0; e < 2; e++) {
-                    const uint32_t r = first + 8 * n + 2 * t + e, end = r < M ? seen(r % B) : 0;
+                    const uint32_t r = first + 8 * n + 2 * t + e;
+                    const uint2 span = r < M ? seen(r % B) : make_uint2(0, 0);
                     float top = -FLT_MAX;
 #pragma unroll
                     for (uint32_t i = 0; i < 2 * ATTN_TOK; i++) {
                         float &x = s[i / 2][n][i % 2 * 2 + e];
-                        x = tok[i / 2][i % 2] < end ? __fmul_rn(x, scale) : -FLT_MAX;
+                        const uint32_t tk = tok[i / 2][i % 2];
+                        x = tk < span.y && tk >= span.x ? __fmul_rn(x, scale) : -FLT_MAX;
                         top = fmaxf(top, x);
                     }
                     top = group_max(top);
@@ -216,8 +220,8 @@ struct StorePart {
     }
 };
 struct SeenAll {
-    uint32_t n;
-    __device__ __forceinline__ uint32_t operator()(uint32_t) const { return n; }
+    uint32_t start, n;
+    __device__ __forceinline__ uint2 operator()(uint32_t) const { return make_uint2(start, n); }
 };
 
 // Grid: (slices of B agents, KV heads, chunks of the prefix). Threads: D.
@@ -226,9 +230,19 @@ static __device__ __forceinline__ void attn_prefix(const float *q, const __half 
                                                    const AttnParams &p, const Consts &c) {
     const uint32_t g = blockIdx.y, start = blockIdx.z * c.chunk;
     const uint32_t n = start < p.prefix_len ? min(c.chunk, p.prefix_len - start) : 0;
+    // A windowed layer never sees this part. The merge reads every part up to n_parts, so the part
+    // must say "empty" here; otherwise it would carry the last global layer's result.
+    if (p.swa_window > 0 && start + n + p.swa_window <= p.pos0 + 1) {
+        float2 *ms = part_ms + (size_t)blockIdx.z * c.rows * c.heads;
+        for (uint32_t i = threadIdx.x; i < c.rows * c.heads; i += blockDim.x) ms[i] = make_float2(-INFINITY, 0.0f);
+        return;
+    }
     const size_t row = (size_t)blockIdx.x * B * c.heads + g * R, out = (size_t)blockIdx.z * c.rows * c.heads + row;
     const size_t kv = ((size_t)g * p.prefix_cap + start) * D;
-    attend<B, R, D, D>(q + row * D, k + kv, v + kv, c.heads, n, p.scale, SeenAll{n},
+    // p.pos0 is an absolute position; this block's token indices start at 0, so the start is relative.
+    const uint32_t first = p.swa_window > 0 && p.pos0 + 1 > p.swa_window ? p.pos0 + 1 - p.swa_window : 0;
+    const uint32_t rel = first > start ? first - start : 0;
+    attend<B, R, D, D>(q + row * D, k + kv, v + kv, c.heads, n, p.scale, SeenAll{rel, n},
                        StorePart{part_o + out * D, part_ms + out, B, c.heads, D});
 }
 
@@ -240,14 +254,19 @@ static __device__ __forceinline__ void attn_tail(const float *q, const __half *k
     const uint32_t g = blockIdx.x, a = blockIdx.y, n = tail_len[a];
     const size_t row = (size_t)a * c.heads + g * R, out = (size_t)p.n_prefix_parts * c.rows * c.heads + row;
     const size_t kv = (size_t)a * p.agent_stride + (size_t)g * p.tail_cap * D;
-    attend<1, R, D, TAIL_THREADS>(q + row * D, k + kv, v + kv, c.heads, n, p.scale, SeenAll{n},
+    const uint32_t tstart = p.swa_window > 0 && n > p.swa_window ? n - p.swa_window : 0;
+    attend<1, R, D, TAIL_THREADS>(q + row * D, k + kv, v + kv, c.heads, n, p.scale, SeenAll{tstart, n},
                                   StorePart{part_o + out * D, part_ms + out, 1, c.heads, D});
 }
 
 // Query i of a block of 8 sees the tokens up to its own. Queries past the last one see nothing.
 struct SeenCausal {
-    uint32_t base, count;
-    __device__ __forceinline__ uint32_t operator()(uint32_t i) const { return i < count ? base + i + 1 : 0; }
+    uint32_t base, count, window;
+    __device__ __forceinline__ uint2 operator()(uint32_t i) const {
+        if (i >= count) return make_uint2(0, 0);
+        const uint32_t end = base + i + 1;
+        return make_uint2(window > 0 && end > window ? end - window : 0, end);
+    }
 };
 struct StoreOut {
     float *out; uint32_t count, heads, d;
@@ -264,7 +283,7 @@ static __device__ __forceinline__ void attn_prefill(const float *q, const __half
     if (q0 >= n) return;
     const uint32_t count = min(8u, n - q0);
     const size_t row = ((size_t)q0 * c.heads + g * R) * D, kv = (size_t)g * p.prefix_cap * D;
-    attend<8, R, D, D>(q + row, k + kv, v + kv, c.heads, p.pos0 + q0 + count, p.scale, SeenCausal{p.pos0 + q0, count},
+    attend<8, R, D, D>(q + row, k + kv, v + kv, c.heads, p.pos0 + q0 + count, p.scale, SeenCausal{p.pos0 + q0, count, p.swa_window},
                        StoreOut{out + row, count, c.heads, D});
 }
 
@@ -291,6 +310,8 @@ ATTN_KERNELS(4, 64)
 ATTN_KERNELS(4, 128)
 ATTN_KERNELS(8, 64)
 ATTN_KERNELS(8, 128)
+// Muse Glimmer: 32 query heads over 2 KV heads.
+ATTN_KERNELS(16, 128)
 
 // One block per query row, one thread per 4 output columns.
 extern "C" __global__ void attn_merge(const float4 *part_o, const float2 *part_ms, float4 *out, AttnParams p, Consts c) {

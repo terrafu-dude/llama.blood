@@ -10,7 +10,7 @@ People who run language models on their own Mac or NVIDIA machine, usually with 
 
 ## Product Purpose
 
-llama.blood is an LLM inference engine written from scratch in Blood 0.0.25 with its own Metal and CUDA kernels. It has a CLI and a server with the OpenAI and Anthropic chat APIs. Success for the site: a visitor knows whether llama.blood can replace their llama-server, trusts the numbers, and builds it.
+llama.blood is an LLM inference engine written from scratch in Blood 0.0.28 with its own Metal and CUDA kernels. It has a CLI and a server with the OpenAI and Anthropic chat APIs. Success for the site: a visitor knows whether llama.blood can replace their llama-server, trusts the numbers, and builds it.
 
 ## Positioning
 

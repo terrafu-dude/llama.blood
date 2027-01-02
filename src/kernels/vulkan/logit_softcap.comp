@@ -1,0 +1,29 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t logits;
+    uint n;
+    uint scale_bits;
+    uint cap_bits;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    float scale = uintBitsToFloat(pc.scale_bits);
+    float cap = uintBitsToFloat(pc.cap_bits);
+    uint full = pc.n >> 2;
+    if (i < full) {
+        Vec4BufRW logits = Vec4BufRW(pc.logits);
+        vec4 v = logits.d[i] * scale;
+        logits.d[i] = cap > 0.0 ? cap * tanh(v / cap) : v;
+    } else if (i == full) {
+        F32BufRW logits = F32BufRW(pc.logits);
+        for (uint j = i * 4u; j < pc.n; j++) {
+            float v = logits.d[j] * scale;
+            logits.d[j] = cap > 0.0 ? cap * tanh(v / cap) : v;
+        }
+    }
+}

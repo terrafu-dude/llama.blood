@@ -1,0 +1,124 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint C_ROWS = 1u;
+layout(constant_id = 1) const uint C_HEADS = 32u;
+layout(constant_id = 2) const uint C_KV_HEADS = 2u;
+layout(constant_id = 3) const uint C_HEAD_DIM = 128u;
+layout(constant_id = 4) const uint C_CHUNK = 512u;
+layout(constant_id = 6) const uint B_SLICE = 1u;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t q;
+    uint64_t k;
+    uint64_t v;
+    uint64_t part_o;
+    uint64_t part_ms;
+    uint prefix_len;
+    uint prefix_cap;
+    uint tail_cap;
+    uint agent_stride;
+    uint n_prefix_parts;
+    uint n_parts;
+    uint scale_bits;
+    uint pos0;
+    uint swa_window;
+    uint64_t pos_buf;
+} pc;
+
+shared float sm_dot[8][gl_WorkGroupSize.x];
+
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint b0 = gl_WorkGroupID.x * 8u;
+    uint g = gl_WorkGroupID.y;
+    uint part = gl_WorkGroupID.z;
+    uint R = C_HEADS / C_KV_HEADS;
+    uint M = B_SLICE * R;
+
+    uint t_start = part * C_CHUNK;
+    uint t_end = min(pc.prefix_len, t_start + C_CHUNK);
+    float scale = uintBitsToFloat(pc.scale_bits);
+
+    uint64_t k_head = pc.k + uint64_t(g) * uint64_t(pc.prefix_cap) * uint64_t(C_HEAD_DIM) * 2ul;
+    uint64_t v_head = pc.v + uint64_t(g) * uint64_t(pc.prefix_cap) * uint64_t(C_HEAD_DIM) * 2ul;
+
+    uint64_t part_row_base = uint64_t(part) * uint64_t(C_ROWS) * uint64_t(C_HEADS);
+
+    for (uint r0 = 0u; r0 < M; r0 += 8u) {
+        uint cnt = min(8u, M - r0);
+        float qr[8];
+        float o[8];
+        float m[8];
+        float z[8];
+        uint qpos[8];
+        for (uint j = 0u; j < 8u; j++) {
+            o[j] = 0.0;
+            m[j] = -3.402823466e+38;
+            z[j] = 0.0;
+            qpos[j] = 0u;
+            if (j < cnt) {
+                uint r = r0 + j;
+                uint a = b0 + (r % B_SLICE);
+                uint h = g * R + (r / B_SLICE);
+                qr[j] = F32Buf(pc.q + ((uint64_t(a) * uint64_t(C_HEADS) + uint64_t(h)) * uint64_t(C_HEAD_DIM) + uint64_t(d)) * 4ul).d[0];
+                if (pc.swa_window > 0u && pc.pos_buf != 0ul) {
+                    qpos[j] = U32Buf(pc.pos_buf).d[a];
+                }
+            } else {
+                qr[j] = 0.0;
+            }
+        }
+
+        // Compute tightest [lo, hi) over the tile for SWA skip.
+        uint lo = t_start;
+        if (pc.swa_window > 0u && pc.pos_buf != 0ul) {
+            uint min_lo = t_end;
+            for (uint j = 0u; j < cnt; j++) {
+                uint wlo = (qpos[j] + 1u > pc.swa_window) ? (qpos[j] + 1u - pc.swa_window) : 0u;
+                min_lo = min(min_lo, wlo);
+            }
+            lo = max(lo, min_lo);
+        }
+
+        for (uint t = lo; t < t_end; t++) {
+            uint64_t kv_bytes = (uint64_t(t) * uint64_t(C_HEAD_DIM) + uint64_t(d)) * 2ul;
+            float kt = float(F16Buf(k_head + kv_bytes).d[0]);
+            float vt = float(F16Buf(v_head + kv_bytes).d[0]);
+
+            for (uint j = 0u; j < cnt; j++) {
+                float s = subgroupAdd(qr[j] * kt);
+                if (subgroupElect()) sm_dot[j][gl_SubgroupID] = s;
+            }
+            barrier();
+
+            for (uint j = 0u; j < cnt; j++) {
+                if (pc.swa_window > 0u && pc.pos_buf != 0ul) {
+                    if (t > qpos[j] || (qpos[j] - t) >= pc.swa_window) continue;
+                }
+                float dot_val = 0.0;
+                for (uint sg = 0u; sg < gl_NumSubgroups; sg++) dot_val += sm_dot[j][sg];
+                float score = dot_val * scale;
+                float nm = max(m[j], score);
+                float alpha = (z[j] > 0.0) ? exp(m[j] - nm) : 0.0;
+                float w = exp(score - nm);
+                o[j] = fma(w, vt, o[j] * alpha);
+                z[j] = z[j] * alpha + w;
+                m[j] = nm;
+            }
+            barrier();
+        }
+
+        for (uint j = 0u; j < cnt; j++) {
+            uint r = r0 + j;
+            uint a = b0 + (r % B_SLICE);
+            uint h = g * R + (r / B_SLICE);
+            uint64_t out_row = part_row_base + uint64_t(a) * uint64_t(C_HEADS) + uint64_t(h);
+            F32BufRW(pc.part_o + (out_row * uint64_t(C_HEAD_DIM) + uint64_t(d)) * 4ul).d[0] = o[j];
+            if (d == 0u) {
+                Vec2BufW(pc.part_ms + out_row * 8ul).d[0] = vec2(m[j], z[j]);
+            }
+        }
+    }
+}

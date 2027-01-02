@@ -1,0 +1,54 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t k_in;
+    uint64_t v_in;
+    uint64_t k_cache;
+    uint64_t v_cache;
+    uint64_t inv_freq;
+    uint64_t pos;
+    uint64_t row_base;
+    uint n_rows;
+    uint n_heads;
+    uint head_dim;
+    uint head_stride;
+    uint row_unit;
+} pc;
+
+void main() {
+    uint half_d = pc.head_dim >> 1;
+    uint x = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    if (x >= pc.n_heads * half_d || row >= pc.n_rows) return;
+    uint g = x / half_d;
+    uint i = x % half_d;
+#if SPLIT
+    uint step = half_d;
+    uint d = i;
+#else
+    uint step = 1u;
+    uint d = 2u * i;
+#endif
+    uint64_t src_bytes = ((uint64_t(row) * uint64_t(pc.n_heads) + uint64_t(g)) * uint64_t(pc.head_dim) + uint64_t(d)) * 4ul;
+    F32Buf kb = F32Buf(pc.k_in + src_bytes);
+    F32Buf vb = F32Buf(pc.v_in + src_bytes);
+    float k0 = kb.d[0];
+    float k1 = kb.d[step];
+#if !NOPE
+    float f = F32Buf(pc.inv_freq).d[i];
+    uint p = U32Buf(pc.pos).d[row];
+    vec2 r = rot_pair(k0, k1, f, p);
+    k0 = r.x;
+    k1 = r.y;
+#endif
+    uint64_t dst_bytes = (uint64_t(U32Buf(pc.row_base).d[row]) * uint64_t(pc.row_unit) + uint64_t(g) * uint64_t(pc.head_stride) + uint64_t(d)) * 2ul;
+    U16BufW kc = U16BufW(pc.k_cache + dst_bytes);
+    U16BufW vc = U16BufW(pc.v_cache + dst_bytes);
+    kc.d[0] = uint16_t(f32_to_f16_rne(k0));
+    kc.d[step] = uint16_t(f32_to_f16_rne(k1));
+    vc.d[0] = uint16_t(f32_to_f16_rne(vb.d[0]));
+    vc.d[step] = uint16_t(f32_to_f16_rne(vb.d[step]));
+}

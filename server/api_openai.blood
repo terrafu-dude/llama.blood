@@ -30,11 +30,12 @@ pub fn openai_ask(mut h: Host, v: std.json.Value, clock: u64) -> Ask fails { Ref
     if max == 0 { max = opt_count(v, "max_tokens")? }
     let usage = false
     if field(v, "stream_options") is .Some(o) { usage = opt_bool(o, "include_usage")? }
+    let string_params = tool_string_params(tools)
     let quick = h.no_think
-    let effort = effort_of(field(v, "reasoning_effort"))?
+    let effort = effort_of(h, field(v, "reasoning_effort"))?
     if field(v, "chat_template_kwargs") is .Some(k) {
         if field(k, "enable_thinking") is .Some(_) { quick = !opt_bool(k, "enable_thinking")? }
-        if field(k, "reasoning_effort") is .Some(e) { effort = effort_of(.Some(e))? }
+        if field(k, "reasoning_effort") is .Some(e) { effort = effort_of(h, .Some(e))? }
     }
     Ask {
         prompt: build_prompt(mut h, msgs, tools, quick, effort)?,
@@ -45,6 +46,7 @@ pub fn openai_ask(mut h: Host, v: std.json.Value, clock: u64) -> Ask fails { Ref
         usage: usage,
         tools: tool_style(h.style, tools.len()),
         names: names,
+        string_params: string_params,
         think: true,
         ignore_eos: opt_bool(v, "ignore_eos")?,
     }

@@ -1,0 +1,28 @@
+#version 450
+#include "common.glsl"
+
+// Parameterized float4 binary elementwise ops: OP=0 add, OP=1 swiglu, OP=2 sigmoid_mul.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t a;
+    uint64_t b;
+    uint64_t out_buf;
+    uint n;
+    uint n_rows;
+    uint row_bytes;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= (pc.n >> 2)) return;
+    vec4 va = Vec4Buf(pc.a).d[i];
+    vec4 vb = Vec4Buf(pc.b).d[i];
+#if OP == 0
+    Vec4BufRW(pc.out_buf).d[i] = va + vb;
+#elif OP == 1
+    Vec4BufRW(pc.out_buf).d[i] = (va / (vec4(1.0) + exp(-va))) * vb;
+#else
+    Vec4BufRW(pc.out_buf).d[i] = va / (vec4(1.0) + exp(-vb));
+#endif
+}

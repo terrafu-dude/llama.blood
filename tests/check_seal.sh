@@ -37,9 +37,11 @@ elif [ "$(uname)" = Linux ]; then
   rc=0; extra=$(printf '%s\n' "$libs" | grep -vE '^(lib(c|m|dl|pthread)\.so\.[0-9]+|ld-linux-x86-64\.so\.2)$') || rc=$?
   if [ "$rc" -eq 0 ]; then echo "unexpected library: $extra"; exit 1; fi
   [ "$rc" -eq 1 ] || { echo "library scan failed (exit $rc)"; exit 1; }
-  # A library opened at run time is not in that list. The bridge may open the NVIDIA driver only.
+  # Libraries opened at run time are not in that list. Check each available bridge.
   opened=$(grep -oE 'dlopen\([^,]*' src/cuda_bridge.c) || { echo "no dlopen found in src/cuda_bridge.c"; exit 1; }
   [ "$opened" = 'dlopen("libcuda.so.1"' ] || { echo "unexpected dlopen in src/cuda_bridge.c: $opened"; exit 1; }
+  opened=$(grep -oE 'dlopen\([^,]*' src/vulkan_bridge.c) || { echo "no dlopen found in src/vulkan_bridge.c"; exit 1; }
+  [ "$opened" = 'dlopen("libvulkan.so.1"' ] || { echo "unexpected dlopen in src/vulkan_bridge.c: $opened"; exit 1; }
 fi
 server="${1:-llama-blood-server}"
 if [ $# -eq 0 ] && [ ! -e "$server" ]; then echo "seal ok (no server binary to check)"; exit 0; fi

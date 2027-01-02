@@ -1,0 +1,78 @@
+/// Checks the Vulkan attention parameter extension without loading a model.
+namespace bcpp
+
+priv fn swa_at(buf: Buf, off: u64) -> At { At { buf: buf, off: off } }
+
+test "Glimmer SWA masks shared and private tokens across the whole head" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        if !g.is_vulkan() { return }
+
+        let dim: u32 = 256
+        let s = Shape { rows: 8, heads: 1, kv_heads: 1, head_dim: dim, chunk: 512 }
+        let attn = AttnPipes.open(g, s)?
+        let tail = AttnTailPipes.open(g, s)?
+        let row_bytes = dim.to_u64() * 4
+        let rows = s.rows.to_u64()
+        let q = g.buffer(rows * row_bytes)?
+        let k = g.buffer(dim.to_u64() * 5 * 2)?
+        let v = g.buffer(dim.to_u64() * 5 * 2)?
+        let part_o = g.buffer(rows * 2 * row_bytes)?
+        let part_ms = g.buffer(rows * 2 * 8)?
+        let out = g.buffer(rows * row_bytes)?
+        let pos = g.buffer(rows * 4)?
+        let tail_len = g.buffer(rows * 4)?
+
+        // With Q and K zero the output is a simple average of the visible V rows.
+        let values: Vec<u8> = []
+        for f16_bits in [0x5640u16, 0x5640, 0x4200, 0x4600, 0x4880] { // 100, 100, 3, 6, 9
+            for _i in 0u32..dim { values.push_u16_le(f16_bits) }
+        }
+        v.write(0, values)?
+        let positions: Vec<u8> = []
+        for _i in 0u64..rows { positions.push_u32_le(4) }
+        pos.write(0, positions)?
+        // Only row 0 has a private tail. Padded rows must not read its K/V.
+        tail_len.write(0, [2u8, 0, 0, 0])?
+        let prefix = AttnParams { prefix_len: 3, prefix_cap: 3, tail_cap: 2, agent_stride: 2 * dim, n_prefix_parts: 1, n_parts: 2, scale: 1.0, pos0: 0 }
+        let tail_off = dim.to_u64() * 3 * 2
+        let results: Vec<u8> = Vec.filled(row_bytes, 0u8)
+        let qa = swa_at(q, 0)
+        let po = swa_at(part_o, 0)
+        let ms = swa_at(part_ms, 0)
+        for (window, want, padded) in [(0u32, 43.6f32, 203.0f32 / 3.0f32), (3u32, 6.0f32, 3.0f32), (1u32, 9.0f32, 0.0f32)] {
+            let a = prefix
+            a.swa_window = window
+            let e = g.begin()?
+            if window == 0 {
+                attn.enc_prefix(e, s, a, qa, swa_at(k, 0), swa_at(v, 0), po, ms)?
+            } else {
+                attn.enc_prefix_swa(e, s, a, qa, swa_at(k, 0), swa_at(v, 0), po, ms, swa_at(pos, 0))?
+            }
+            tail.enc_tail(e, s, a, qa, swa_at(k, tail_off), swa_at(v, tail_off), po, ms, swa_at(tail_len, 0))?
+            e.barrier()?
+            attn.enc_merge(e, s, a, po, ms, swa_at(out, 0))?
+            e.submit()?
+            let _span = e.wait()?
+            out.read(0, mut results)?
+            for i in 0u32..dim {
+                let x = std.f32.from_bits(std.bytes.load_u32_le(results, i.to_u64() * 4))
+                assert std.f32.abs(x - want) < 0.0001f32
+            }
+            out.read((rows - 1) * row_bytes, mut results)?
+            let x = std.f32.from_bits(std.bytes.load_u32_le(results, row_bytes - 4))
+            assert std.f32.abs(x - padded) < 0.0001f32
+        }
+
+        let a = AttnParams { prefix_len: 5, prefix_cap: 5, tail_cap: 0, agent_stride: 0, n_prefix_parts: 0, n_parts: 0, scale: 1.0, pos0: 3, swa_window: 3 }
+        let query = g.buffer(dim.to_u64() * 2 * 4)?
+        let e = g.begin()?
+        tail.enc_prefill(e, s, a, swa_at(query, 0), swa_at(k, 0), swa_at(v, 0), po, 2)?
+        e.submit()?
+        let _span = e.wait()?
+        part_o.read(0, mut results)?
+        assert std.f32.abs(std.f32.from_bits(std.bytes.load_u32_le(results, 0)) - 109.0f32 / 3.0f32) < 0.0001f32
+        part_o.read(dim.to_u64() * 4, mut results)?
+        assert std.f32.from_bits(std.bytes.load_u32_le(results, 0)) == 6.0f32
+    }
+}

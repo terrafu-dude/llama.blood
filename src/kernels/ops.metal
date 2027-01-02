@@ -191,13 +191,13 @@ kernel void kv_store(device const float *k [[buffer(0)]], device const float *v 
                      device half *k_cache [[buffer(2)]], device half *v_cache [[buffer(3)]],
                      device const float *inv_freq [[buffer(4)]], device const uint *pos [[buffer(5)]],
                      device const uint *row_base [[buffer(6)]], constant RopeParams &p [[buffer(7)]],
-                     uint2 gid [[thread_position_in_grid]]) {
+                     constant uint &row_unit [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
     const uint half_d = p.head_dim / 2;
     if (gid.x >= p.n_heads * half_d || gid.y >= p.n_rows) return;
     const uint g = gid.x / half_d, i = gid.x % half_d, step = SPLIT ? half_d : 1, d = SPLIT ? i : 2 * i;
     const ulong src = (ulong(gid.y) * p.n_heads + g) * p.head_dim + d;
     const float2 r = rot_pair(k[src], k[src + step], inv_freq[i], pos[gid.y]);
-    const ulong dst = ulong(row_base[gid.y]) + ulong(g) * p.head_stride + d;
+    const ulong dst = ulong(row_base[gid.y]) * row_unit + ulong(g) * p.head_stride + d;
     k_cache[dst] = half(r.x);
     k_cache[dst + step] = half(r.y);
     v_cache[dst] = half(v[src]);
@@ -209,7 +209,7 @@ kernel void kv_store(device const float *k [[buffer(0)]], device const float *v 
         device float *, device const float *, device const uint *, constant RopeParams &, uint2); \
     template [[host_name("kv_store" SUFFIX)]] kernel void kv_store<SPLIT>(device const float *, \
         device const float *, device half *, device half *, device const float *, \
-        device const uint *, device const uint *, constant RopeParams &, uint2);
+        device const uint *, device const uint *, constant RopeParams &, constant uint &, uint2);
 ROPE_KERNELS("", false)
 ROPE_KERNELS("_split", true)
 #undef ROPE_KERNELS

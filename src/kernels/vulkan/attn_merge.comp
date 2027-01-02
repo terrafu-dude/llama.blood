@@ -1,0 +1,50 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint C_ROWS = 1u;
+layout(constant_id = 1) const uint C_HEADS = 32u;
+layout(constant_id = 2) const uint C_KV_HEADS = 2u;
+layout(constant_id = 3) const uint C_HEAD_DIM = 128u;
+layout(constant_id = 4) const uint C_CHUNK = 512u;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t part_o;
+    uint64_t part_ms;
+    uint64_t out_buf;
+    uint prefix_len;
+    uint prefix_cap;
+    uint tail_cap;
+    uint agent_stride;
+    uint n_prefix_parts;
+    uint n_parts;
+    uint scale_bits;
+    uint pos0;
+} pc;
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint col = gl_LocalInvocationID.x;
+    uint rows = C_ROWS * C_HEADS;
+    uint width = C_HEAD_DIM >> 2;
+    if (row >= rows || col >= width) return;
+
+    float top = -3.402823466e+38;
+    for (uint i = 0u; i < pc.n_parts; i++) {
+        vec2 mz = Vec2Buf(pc.part_ms + (uint64_t(i) * uint64_t(rows) + uint64_t(row)) * 8ul).d[0];
+        if (mz.y > 0.0) top = max(top, mz.x);
+    }
+    vec4 o = vec4(0.0);
+    float z = 0.0;
+    for (uint i = 0u; i < pc.n_parts; i++) {
+        uint64_t idx = uint64_t(i) * uint64_t(rows) + uint64_t(row);
+        vec2 mz = Vec2Buf(pc.part_ms + idx * 8ul).d[0];
+        if (!(mz.y > 0.0)) continue;
+        float f = exp(mz.x - top);
+        vec4 x = Vec4Buf(pc.part_o + (idx * uint64_t(width) + uint64_t(col)) * 16ul).d[0];
+        o = fma(vec4(f), x, o);
+        z += f * mz.y;
+    }
+    float inv = (z > 0.0) ? (1.0 / z) : 0.0;
+    Vec4BufRW(pc.out_buf + (uint64_t(row) * uint64_t(width) + uint64_t(col)) * 16ul).d[0] = o * inv;
+}

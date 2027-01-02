@@ -1,0 +1,102 @@
+#version 450
+#include "common.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer U32BufRW { uint d[]; };
+
+// GPU-resident DFlash2 greedy pairwise selector walk (eliminates 255 uncached WC CPU reads).
+// Grid: [1, 1, 1], Local: [256, 1, 1] (one thread per rank lane for rank <= 256).
+// Writes out_toks[0] = count, out_toks[1..count] = chosen draft token IDs.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t topk_ids;
+    uint64_t topk_vals;
+    uint64_t sel_gate;
+    uint64_t sel_prev;
+    uint64_t sel_next;
+    uint64_t out_toks;
+    uint anchor_tok;
+    uint n_draft;
+    uint top_k;
+    uint rank;
+    uint p_min_bits;
+} pc;
+
+shared float sm_sum[gl_WorkGroupSize.x];
+shared float sm_scores[32];
+shared uint sm_prev;
+shared uint sm_stop;
+
+float load_bf16(uint64_t base, uint idx) {
+    uint16_t raw = U16Buf(base).d[idx];
+    return uintBitsToFloat(uint(raw) << 16);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    float p_min = uintBitsToFloat(pc.p_min_bits);
+    uint64_t row_bytes = uint64_t(pc.rank) * 2ul;
+
+    if (tid == 0u) {
+        sm_prev = pc.anchor_tok;
+        sm_stop = 0u;
+        U32BufRW(pc.out_toks).d[0] = 0u;
+    }
+    barrier();
+
+    for (uint i = 0u; i < pc.n_draft; i++) {
+        uint prev_tok = sm_prev;
+        uint64_t prev_row = pc.sel_prev + uint64_t(prev_tok) * row_bytes;
+        uint64_t gate_row = pc.sel_gate + uint64_t(i) * uint64_t(pc.rank) * 4ul;
+
+        float cond0 = (tid < pc.rank) ? (load_bf16(prev_row, tid) * F32Buf(gate_row).d[tid]) : 0.0;
+
+        for (uint k = 0u; k < pc.top_k; k++) {
+            uint64_t idx = uint64_t(i) * uint64_t(pc.top_k) + uint64_t(k);
+            uint cid = U32Buf(pc.topk_ids).d[uint(idx)];
+            uint64_t next_row = pc.sel_next + uint64_t(cid) * row_bytes;
+
+            float acc = (tid < pc.rank) ? (load_bf16(next_row, tid) * cond0) : 0.0;
+            for (uint j = tid + 256u; j < pc.rank; j += 256u) {
+                float c_j = load_bf16(prev_row, j) * F32Buf(gate_row).d[j];
+                acc += load_bf16(next_row, j) * c_j;
+            }
+            acc = subgroupAdd(acc);
+            if (subgroupElect()) sm_sum[sg] = acc;
+            barrier();
+
+            if (tid == 0u) {
+                float tot = 0.0;
+                for (uint s = 0u; s < gl_NumSubgroups; s++) tot += sm_sum[s];
+                sm_scores[k] = tot + F32Buf(pc.topk_vals).d[uint(idx)];
+            }
+            barrier();
+        }
+
+        if (tid == 0u) {
+            uint best_k = 0u;
+            float best_s = sm_scores[0];
+            for (uint k = 1u; k < pc.top_k; k++) {
+                if (sm_scores[k] > best_s) {
+                    best_s = sm_scores[k];
+                    best_k = k;
+                }
+            }
+            if (p_min > 0.0) {
+                float sum = 0.0;
+                for (uint k = 0u; k < pc.top_k; k++) sum += exp(sm_scores[k] - best_s);
+                if (1.0 / sum < p_min) sm_stop = 1u;
+            }
+            if (sm_stop == 0u) {
+                uint64_t bidx = uint64_t(i) * uint64_t(pc.top_k) + uint64_t(best_k);
+                uint chosen = U32Buf(pc.topk_ids).d[uint(bidx)];
+                U32BufRW(pc.out_toks).d[1u + i] = chosen;
+                U32BufRW(pc.out_toks).d[0] = i + 1u;
+                sm_prev = chosen;
+            }
+        }
+        barrier();
+        if (sm_stop != 0u) break;
+    }
+}

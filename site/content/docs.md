@@ -4,7 +4,7 @@ You’ll build a terminal program and a local API server. Start with the termina
 
 ## Install
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood) and check that `blood --version` finds it. On macOS, add `$HOME/.blood/bin` to your PATH if needed.
+Install [Blood 0.0.28](https://github.com/anomalyco/blood) and check that `blood --version` finds it. On macOS, add `$HOME/.blood/bin` to your PATH if needed.
 
 - On a Mac, you need Apple Silicon and macOS 15 or later.
 - On Linux, you need x86-64 with an NVIDIA GPU, CUDA driver, `nvcc`, and `xxd`. The build targets A100, L4, and H100 generations. We tested L4 and H100.

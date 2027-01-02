@@ -1,0 +1,61 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t logits;
+    uint64_t tokens;
+    uint n_vocab;
+    uint n_rows;
+    uint pad;
+} pc;
+
+shared float sm_v[gl_WorkGroupSize.x];
+shared uint sm_i[gl_WorkGroupSize.x];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.n_rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint n4 = pc.n_vocab >> 2;
+    Vec4Buf z = Vec4Buf(pc.logits + uint64_t(row) * uint64_t(pc.n_vocab) * 4ul);
+
+    float bv = -3.402823466e+38;
+    uint bi = 0xFFFFFFFFu;
+    for (uint i = tid; i < n4; i += gl_WorkGroupSize.x) {
+        vec4 v = z.d[i];
+        uint base = i << 2;
+        if (v.x > bv || (v.x == bv && base < bi)) { bv = v.x; bi = base; }
+        if (v.y > bv || (v.y == bv && base + 1u < bi)) { bv = v.y; bi = base + 1u; }
+        if (v.z > bv || (v.z == bv && base + 2u < bi)) { bv = v.z; bi = base + 2u; }
+        if (v.w > bv || (v.w == bv && base + 3u < bi)) { bv = v.w; bi = base + 3u; }
+    }
+    // Tail if n_vocab not divisible by 4
+    if (tid == 0u) {
+        F32Buf zf = F32Buf(pc.logits + uint64_t(row) * uint64_t(pc.n_vocab) * 4ul);
+        for (uint k = n4 << 2; k < pc.n_vocab; k++) {
+            float v = zf.d[k];
+            if (v > bv || (v == bv && k < bi)) { bv = v; bi = k; }
+        }
+    }
+
+    // Subgroup reduction preserving lowest index on ties
+    float sg_max = subgroupMax(bv);
+    uint sg_idx = subgroupMin((bv == sg_max) ? bi : 0xFFFFFFFFu);
+    if (subgroupElect()) {
+        sm_v[gl_SubgroupID] = sg_max;
+        sm_i[gl_SubgroupID] = sg_idx;
+    }
+    barrier();
+    if (tid == 0u) {
+        float fv = -3.402823466e+38;
+        uint fi = 0xFFFFFFFFu;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) {
+            float v = sm_v[s];
+            uint idx = sm_i[s];
+            if (v > fv || (v == fv && idx < fi)) { fv = v; fi = idx; }
+        }
+        U32BufW(pc.tokens).d[row] = fi;
+    }
+}

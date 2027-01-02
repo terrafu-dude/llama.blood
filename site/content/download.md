@@ -4,7 +4,7 @@ One paste builds both programs from source: `blood_cpp` (685 KB) and `llama-bloo
 
 ## Before you start
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood) and check it.
+Install [Blood 0.0.28](https://github.com/anomalyco/blood) and check it.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

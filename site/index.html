@@ -16,7 +16,7 @@
         <li><a href="./benchmarks.html#nvidia-h100"><b>3.92x</b><span>throughput and 5.75x faster first token than llama-server. H100, 16 requests, one shared prompt</span></a></li>
         <li><a href="./benchmarks.html#after-a-server-restart"><b>21.6x</b><span>faster first token after a restart with the SSD cache. 0.42 s, down from 9.06 s on an M4</span></a></li>
         <li><a href="#compare"><b>2.3 MB</b><span>for the CLI and the server together. Ollama is 243 MB and LM Studio is 702 MB</span></a></li>
-        <li><a href="./privacy.html"><b>0</b><span>network symbols in the 685 KB CLI on macOS and Linux — verified in the compiled binary. On Windows, the only one is <code>closesocket</code></span></a></li>
+        <li><a href="./privacy.html"><b>0</b><span>network symbols in the 685 KB CLI on macOS and Linux — verified in the compiled binary. On Windows, it has four Winsock helpers that can’t connect or send</span></a></li>
       </ul>
     </div>
   </section>
@@ -38,7 +38,7 @@
         <li><h3>OpenAI and Anthropic</h3><p><code>/v1/chat/completions</code>, <code>/v1/messages</code>, and <code>/v1/messages/count_tokens</code>, with SSE streaming and tool calls. Works with Claude Code and both official SDKs. <a href="./server.html">Server</a></p></li>
         <li><h3>Shared-prefix attention</h3><p>Each pass over the shared KV cache scores 8 agents, so 16 agents take 2 reads per step in place of 16. Every agent keeps a private tail. <a href="./agents.html">How it works</a></p></li>
         <li><h3>21.6x faster restarts</h3><p>256-token KV blocks go to your SSD, keyed by BLAKE3 hashes of the model and tokens. A 3,106-token prompt answers in 0.42 s, down from 9.06 s.</p></li>
-        <li><h3>Zero-.Net CLI</h3><p>685 KB, compiled without Blood’s network capability. <code>check_seal.sh</code> finds 0 network symbols in the macOS and Linux binaries. The Windows one has a single network import, <code>closesocket</code>. <a href="./privacy.html">What that covers</a></p></li>
+        <li><h3>Zero-.Net CLI</h3><p>685 KB, compiled without Blood’s network capability. <code>check_seal.sh</code> finds 0 network symbols in the macOS and Linux binaries. The Windows one has four Winsock imports, and none can connect or send. <a href="./privacy.html">What that covers</a></p></li>
         <li><h3>2.3 MB in total</h3><p>The 685 KB CLI and the 1.5 MB server on a Mac, with the Metal shaders inside. No runtime and no Python.</p></li>
         <li><h3>Checked math and memory</h3><p>269 of 269 kernel cases match NumPy, 537 of 537 texts match llama-tokenize, and compute-sanitizer reports 0 errors. <a href="./benchmarks.html#verification-and-numerical-precision">Verification</a></p></li>
       </ul>
@@ -95,7 +95,7 @@
           <tr><th scope="row">GPU memory, 16 agents</th><td><b>3.8 GiB</b> 2.5x less</td><td>9.5 GiB</td><td>Not tested</td><td>Not tested</td></tr>
           <tr><th scope="row">Prompt cache after a restart</th><td><b>21.6x</b> faster than a cold read</td><td>Yes, experimental</td><td>MLX models only</td><td>MLX only, cleared on unload</td></tr>
           <tr><th scope="row">Size on a Mac</th><td><b>2.3 MB</b></td><td>18 MB</td><td>243 MB</td><td>702 MB</td></tr>
-          <tr><th scope="row">CLI without network code</th><td><b>Yes</b> 0 symbols, or only <code>closesocket</code> on Windows</td><td>No, it can fetch models</td><td>No, it calls a server</td><td>No, it calls a server</td></tr>
+          <tr><th scope="row">CLI without network code</th><td><b>Yes</b> 0 symbols, or 4 Winsock helpers on Windows</td><td>No, it can fetch models</td><td>No, it calls a server</td><td>No, it calls a server</td></tr>
           <tr><th scope="row">GPU kernels</th><td>Its own Metal and PTX</td><td>Its own, in ggml</td><td>From llama.cpp and MLX</td><td>From llama.cpp and MLX</td></tr>
           <tr><th scope="row">Hardware</th><td>Apple Silicon, NVIDIA on Linux or Windows x64 (experimental on Windows)</td><td>Nearly everything, with CPU</td><td>macOS, Windows, Linux</td><td>macOS, Windows, Linux</td></tr>
           <tr><th scope="row">License</th><td>MIT</td><td>MIT</td><td>MIT</td><td>Closed app</td></tr>

@@ -23,6 +23,7 @@ pub struct Gen {
     pub id: u64
     pub phase: Phase
     pub prompt: Vec<u32>
+    pub hist: Vec<u32>
     /// Most tokens to make.
     pub limit: u32
     pub arrived: u64
@@ -73,6 +74,10 @@ pub struct Engine {
     pub kv_saved: u64
     /// The cache was asked for this group's blocks already.
     pub kv_probed: bool
+    pub draft: u32 = 0
+    pub draft_p_min: f32 = 0.0f32
+    /// Like `gr`, a Vec so decoding can update the drafter in place.
+    pub dflash: Vec<bcpp.DFlash> = []
 }
 
 /// A shared prefix that waits in GPU memory while the group runs on another one.
@@ -180,12 +185,15 @@ pub fn Engine.add(mut en: Engine, id: u64, api: Api, move a: Ask, created: i64) 
     let reply = Reply.new(api, a.stream, a.usage, "${en.boot}_$id", en.host.model, created, a.prompt.len())
     reply.think = a.think
     reply.begin()
+    let filter = Filter.new(a.stops.clone(), a.tools, a.names.clone())
+    filter.set_string_params(a.string_params)
     en.gens.push(Gen {
         id: id, phase: Phase.Waiting,
         limit: limit,
         prompt: a.prompt.clone(),
+        hist: if en.draft > 0 && en.dflash.is_empty() && sampler is .None { a.prompt.clone() } else { [] },
         arrived: std.perf.now_ns(), slot: 0, fed: 0, last: 0, sampler: move sampler, sp: a.sp, dec: bcpp.Utf8Decoder.new(), reader: InkReader.new(), ignore_eos: a.ignore_eos && en.ink.len() > 0,
-        filter: Filter.new(a.stops.clone(), a.tools, a.names.clone()), reply: move reply, sent: 0, seen: 0,
+        filter: filter, reply: move reply, sent: 0, seen: 0,
     })
 }
 
@@ -254,6 +262,7 @@ priv fn Engine.start_group(mut en: Engine, now: u64) -> bool needs { bcpp.GpuSys
         let had = en.gr[0].prefix_len.to_u64()
         let keep = std.num.min(common_prefix(en.shared, prompts[0]), std.num.min(share, had))
         en.gr[0].truncate(keep.to_u32()) ?? en.gr[0].reset()
+        if en.dflash.len() > 0 { en.dflash[0].truncate(en.gr[0].prefix_len) }
     }
     en.shared = prompts[0].view_of()[0..share].to_vec()
     if en.ink.len() > 0 { en.ink[0].turn(en.shared, en.slots.len()) } else { en.kv_group(en.gr[0].prefix_len.to_u64()) }
@@ -269,6 +278,7 @@ priv fn Engine.use_prefix(mut en: Engine, want: [u32]) {
     en.shared = en.parked[i].toks.clone()
     en.parked[i] = Parked { toks: held, used: if held.is_empty() { 0 } else { en.steps } }
     en.gr[0].swap_prefix(i, en.shared.len().to_u32())
+    if en.dflash.len() > 0 { en.dflash[0].reset() }
     // Blocks of this prefix that are on disk already are found there again.
     en.kv_saved = 0
 }
@@ -306,13 +316,17 @@ priv fn Engine.place(mut en: Engine, i: u64) {
 
 priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
     if en.ink.len() > 0 { return en.ink_compute()? }
-    if en.gr[0].prefix_len.to_u64() < en.shared.len() { en.kv_load() }
-    let have = en.gr[0].prefix_len.to_u64()
+    // Disk blocks store only target KV. Read the prompt on both models when a drafter is active.
+    if en.dflash.is_empty() && en.gr[0].prefix_len.to_u64() < en.shared.len() { en.kv_load() }
+    let pos = en.gr[0].prefix_len
+    let have = pos.to_u64()
     if have < en.shared.len() {
         let to = std.num.min(en.shared.len(), have + bcpp.PREFILL_CHUNK.to_u64())
         en.gr[0].prefill(en.shared.view_of()[have..to])?
+        if en.dflash.len() > 0 { en.dflash[0].inject(en.gr[0].tap_buffer()?, pos, (to - have).to_u32())? }
         return
     }
+    if en.spec_slot() is .Some(i) { return en.compute_spec(i)? }
     let rows: u64 = 0
     for s in 0u64..en.slots.len() { if en.slots[s] != 0 { rows = s + 1 } }
     if rows == 0 { return }
@@ -340,6 +354,50 @@ priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.
             t = draw(mut en.gens[i], mut row)?
         }
         en.accept(i, t)
+    }
+}
+
+/// Only a lone greedy request with no private KV can verify into the shared prefix.
+priv fn Engine.spec_slot(en: Engine) -> Option<u64> {
+    if en.draft == 0 || en.count(Phase.Running) != 1 || en.gr[0].prefix_len >= en.gr[0].max_prefix { return .None }
+    for i in 0u64..en.gens.len() {
+        let g = en.gens[i]
+        if g.phase != Phase.Running { continue }
+        if g.sampler is .None && g.fed == 0 &&
+            (g.reply.made > 0 || g.prompt.len() == en.shared.len() + 1) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Engine.compute_spec(mut en: Engine, i: u64) needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    let pos = en.gr[0].prefix_len
+    let room = std.num.min(en.gens[i].limit.to_u64() - en.gens[i].reply.made, (en.gr[0].max_prefix - pos).to_u64())
+    let max_draft = std.num.min(en.draft.to_u64(), room - 1)
+    let cur = if en.gens[i].reply.made == 0 {
+        en.gens[i].prompt[en.gens[i].prompt.len() - 1]
+    } else {
+        en.gens[i].last
+    }
+    let guesses = if en.dflash.is_empty() {
+        bcpp.ngram_draft(en.gens[i].hist, max_draft)
+    } else if max_draft > 0 && en.dflash[0].ctx_len == pos {
+        en.dflash[0].draft(cur, pos, max_draft.to_u32(), en.draft_p_min)?
+    } else {
+        []
+    }
+    let batch: Vec<u32> = [cur]
+    for t in guesses { batch.push(t) }
+    let next = en.gr[0].verify_step(batch)?
+    let fed: u32 = 0
+    for j in 0u64..next.len() {
+        en.gr[0].advance_prefix(1)?
+        en.shared.push(batch[j])
+        fed += 1
+        en.accept(i, next[j])
+        if en.gens[i].phase != Phase.Running || j == guesses.len() || next[j] != guesses[j] { break }
+    }
+    if en.dflash.len() > 0 && en.dflash[0].ctx_len == pos {
+        en.dflash[0].inject(en.gr[0].tap_buffer()?, pos, fed)?
     }
 }
 
@@ -392,6 +450,7 @@ priv fn Engine.accept(mut en: Engine, i: u64, t: u32) {
         return
     }
     en.gens[i].last = t
+    if !en.gens[i].hist.is_empty() { en.gens[i].hist.push(t) }
     en.gens[i].reply.made += 1
     let evs: Vec<Ev> = []
     if en.ink.len() > 0 && en.host.tok.special.contains(t) {
@@ -435,6 +494,7 @@ priv fn Engine.fail_running(mut en: Engine, message: str) {
     }
     en.shared = []
     if en.ink.len() > 0 { en.ink[0].reset() } else { en.gr[0].reset() }
+    if en.dflash.len() > 0 { en.dflash[0].reset() }
     en.kv_group(0)
 }
 

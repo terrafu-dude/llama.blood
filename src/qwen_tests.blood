@@ -134,6 +134,41 @@ priv fn tiny_tensors(mut g: Gg) {
     g.tensor("blk.0.ffn_down.weight", 1, [128u64, 64])
 }
 
+test "Glimmer loads layer gates, post norms, SWA and NoPE from its GGUF" {
+    let g = tiny_keys("muse-glimmer")
+    g.flag("tokenizer.ggml.add_bos_token", false)
+    g.u32s("muse-glimmer.attention.sliding_window", 4)
+    g.u32s("muse-glimmer.context_length", 16)
+    g.f32s("muse-glimmer.rope.freq_base_swa", 500000.0f32)
+    g.f32s("muse-glimmer.logit_scale", 0.25f32)
+    g.f32s("muse-glimmer.final_logit_softcapping", 20.0f32)
+    tiny_tensors(mut g)
+    g.tensor("blk.0.attn_q_norm.weight", 0, [32u64])
+    g.tensor("blk.0.attn_k_norm.weight", 0, [32u64])
+    g.tensor("blk.0.attn_gate.weight", 1, [64u64, 128])
+    g.tensor("blk.0.post_attention_norm.weight", 0, [64u64])
+    g.tensor("blk.0.post_ffw_norm.weight", 0, [64u64])
+    let h = g.head()
+    let fallback = parse_meta(h, h.len() + g.data)?
+    assert fallback.weights.layers[0].is_swa && fallback.weights.layers[0].has_rope
+
+    let wrong = g.clone()
+    wrong.u32s("muse-glimmer.attention.sliding_window_pattern", 4)
+    assert load_error(wrong).contains("want one bool per layer")
+
+    g.key("muse-glimmer.attention.sliding_window_pattern", 9)
+    g.kv.push_u32_le(7)
+    put_u64(mut g.kv, 1)
+    g.kv.push(0u8)
+    let h = g.head()
+    let m = parse_meta(h, h.len() + g.data)?
+    let layer = m.weights.layers[0]
+    assert !layer.is_swa && !layer.has_rope
+    assert layer.attn_gate.n_out == 128 && layer.attn_post_norm.n_in == 64 && layer.ffn_post_norm.n_in == 64
+    assert m.config.embd_rms_norm && !m.config.split_rope && m.config.swa_window == 4 && m.config.rope_base == 500000.0f32
+    assert m.config.logit_scale == 0.25f32 && m.config.final_logit_softcapping == 20.0f32
+}
+
 /// A complete Qwen3 header without BOS.
 priv fn tiny_qwen3() -> Gg {
     let g = tiny_keys("qwen3")
@@ -281,15 +316,16 @@ test "the pre-tokenizer name picks the digit rule, and an unknown one is refused
     let l = try { Tokenizer.from_head(tiny_vocab("llama-bpe", ms))? } catch { GpuError { .. } => { assert false; return } }
     assert q.encode("2026", false) == [50u32, 48, 50, 54]
     assert l.encode("2026", false) == [258u32, 50, 54]
-    assert vocab_error(tiny_vocab("gpt-2", ms)).contains("unsupported pre-tokenizer gpt-2, want llama-bpe, qwen2, or tekken")
+    assert vocab_error(tiny_vocab("llama4", ms)) == "none"
+    assert vocab_error(tiny_vocab("gpt-2", ms)).contains("unsupported pre-tokenizer gpt-2, want llama-bpe, qwen2, tekken, inkling2, gpt-4o, or llama4")
 }
 
-test "tekken splits at a change to capitals, and leaves digits and contractions apart" {
+test "Tekken and Glimmer split cased words with different digit and contraction rules" {
     let toks: Vec<str> = [byte_text(b) for b in 0u32..256]
-    for t in ["aB", "Ba", "a'", "20", "</s>"] { toks.push(t.clone()) }
+    for t in ["aB", "Ba", "a'", "20", "</s>", "<|eot|>", "<|eom|>"] { toks.push(t.clone()) }
     let types: Vec<u32> = Vec.filled(260, 1u32)
-    types.push(3u32)
-    let cases: Vec<(str, Vec<u32>)> = [("tekken", [97u32, 257, 50, 48, 97, 39, 115]), ("llama-bpe", [256u32, 97, 259, 97, 39, 115])]
+    for _i in 0u32..3 { types.push(3u32) }
+    let cases: Vec<(str, Vec<u32>)> = [("tekken", [97u32, 257, 50, 48, 97, 39, 115]), ("llama-bpe", [256u32, 97, 259, 97, 39, 115]), ("inkling2", [97u32, 257, 259, 258, 115]), ("gpt-4o", [97u32, 257, 259, 258, 115])]
     for (pre, want) in cases {
         let g = Gg.new()
         g.text("tokenizer.ggml.model", "gpt2")
@@ -301,7 +337,8 @@ test "tekken splits at a change to capitals, and leaves digits and contractions 
         g.flag("tokenizer.ggml.add_bos_token", false)
         let t = try { Tokenizer.from_head(g.head())? } catch { GpuError { .. } => { assert false; return } }
         assert t.encode("aBa20a's", false) == want
-        assert t.eog == [260u32]
+        assert t.eog == [260u32, 261]
+        assert !t.is_eog(262)
     }
     let spm = Gg.new()
     spm.text("tokenizer.ggml.model", "llama")
@@ -332,4 +369,52 @@ test "qwen3 fim and repo markers are classified as end-of-generation tokens" {
     g.flag("tokenizer.ggml.add_bos_token", false)
     let tok = try { Tokenizer.from_head(g.head())? } catch { GpuError { .. } => { assert false; return } }
     assert tok.eog == [256u32, 257, 258, 259]
+}
+
+priv fn Gg.u8s(mut g: Gg, key: str, vs: [u8]) {
+    g.key(key, 9)
+    g.kv.push_u32_le(0)
+    put_u64(mut g.kv, vs.len())
+    for v in vs { g.kv.push(v) }
+}
+
+priv fn Gg.u32_arr(mut g: Gg, key: str, vs: [u32]) {
+    g.key(key, 9)
+    g.kv.push_u32_le(4)
+    put_u64(mut g.kv, vs.len())
+    for v in vs { g.kv.push_u32_le(v) }
+}
+
+test "tokenizer rejects wrong element types for tokens, token_type, and merges" {
+    let toks: Vec<str> = [byte_text(b) for b in 0u32..256]
+    let u8_types: Vec<u8> = Vec.filled(256, 1u8)
+    let g1 = Gg.new()
+    g1.text("tokenizer.ggml.pre", "qwen2")
+    g1.texts("tokenizer.ggml.tokens", toks)
+    g1.u8s("tokenizer.ggml.token_type", u8_types)
+    // Pad trailing bytes after token_type so data_offset + 4 * 256 <= head.len()
+    g1.u8s("pad", Vec.filled(1024, 1u8))
+    g1.texts("tokenizer.ggml.merges", [])
+    g1.u32s("tokenizer.ggml.eos_token_id", 0)
+    g1.flag("tokenizer.ggml.add_bos_token", false)
+    assert vocab_error(g1.head()).contains("tokenizer.ggml.token_type")
+
+    let g2 = Gg.new()
+    g2.text("tokenizer.ggml.pre", "qwen2")
+    g2.u32_arr("tokenizer.ggml.tokens", [1u32])
+    g2.i32s("tokenizer.ggml.token_type", [1u32])
+    g2.texts("tokenizer.ggml.merges", [])
+    g2.u32s("tokenizer.ggml.eos_token_id", 0)
+    g2.flag("tokenizer.ggml.add_bos_token", false)
+    assert vocab_error(g2.head()).contains("tokenizer.ggml.tokens")
+
+    let good_types: Vec<u32> = Vec.filled(256, 1u32)
+    let g3 = Gg.new()
+    g3.text("tokenizer.ggml.pre", "qwen2")
+    g3.texts("tokenizer.ggml.tokens", toks)
+    g3.i32s("tokenizer.ggml.token_type", good_types)
+    g3.u32_arr("tokenizer.ggml.merges", [1u32])
+    g3.u32s("tokenizer.ggml.eos_token_id", 0)
+    g3.flag("tokenizer.ggml.add_bos_token", false)
+    assert vocab_error(g3.head()).contains("tokenizer.ggml.merges")
 }

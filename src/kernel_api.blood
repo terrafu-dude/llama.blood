@@ -24,8 +24,15 @@ pub struct AttnParams {
     pub n_parts: u32
     pub scale: f32
     pub pos0: u32
+    /// Sliding-window width on layers that use one; 0 means every visible token.
+    pub swa_window: u32 = 0
 }
 
-pub fn AttnParams.words(a: AttnParams) -> [u32; 8] {
-    [a.prefix_len, a.prefix_cap, a.tail_cap, a.agent_stride, a.n_prefix_parts, a.n_parts, a.scale.to_bits(), a.pos0]
+/// Binds the whole parameter block, window included. The Vulkan encoders call this.
+pub fn AttnParams.bind(a: AttnParams, e: Enc, i: u32) needs { GpuSys } fails { GpuError } {
+    e.params(i, a.words())?
+}
+
+pub fn AttnParams.words(a: AttnParams) -> [u32; 9] {
+    [a.prefix_len, a.prefix_cap, a.tail_cap, a.agent_stride, a.n_prefix_parts, a.n_parts, a.scale.to_bits(), a.pos0, a.swa_window]
 }

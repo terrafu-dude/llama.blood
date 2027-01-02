@@ -1,0 +1,25 @@
+#version 450
+#include "common.glsl"
+
+// Copies `n_rows` rows of width `n_embd` from `src` into slot `tap_idx` of `dst`
+// laid out as [n_rows, n_taps * n_embd].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t src;
+    uint64_t dst;
+    uint n_rows;
+    uint n_embd;
+    uint n_taps;
+    uint tap_idx;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint total = pc.n_rows * pc.n_embd;
+    if (i >= total) return;
+    uint row = i / pc.n_embd;
+    uint col = i - row * pc.n_embd;
+    uint64_t dst_idx = (uint64_t(row) * uint64_t(pc.n_taps) + uint64_t(pc.tap_idx)) * uint64_t(pc.n_embd) + uint64_t(col);
+    F32BufRW(pc.dst + dst_idx * 4ul).d[0] = F32Buf(pc.src + uint64_t(i) * 4ul).d[0];
+}

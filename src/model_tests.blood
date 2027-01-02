@@ -98,7 +98,7 @@ test "rejects an unknown architecture" {
         let mamba = std.bytes.of_str("mamba")
         assert sp.len == mamba.len()
         for i in 0u64..sp.len { h[sp.offset + i] = mamba[i] }
-        assert parse_error(h, m.file_len).contains("unsupported architecture mamba, want llama or qwen3")
+        assert parse_error(h, m.file_len).contains("unsupported architecture mamba, want llama, qwen3, or muse-glimmer")
     }
 }
 
@@ -116,7 +116,7 @@ test "rejects an unsupported tensor type" {
         let m = head_1b()?
         let e = error_with_type(m, "blk.0.attn_q.weight", 13u8)
         assert e.contains("unsupported tensor type 13 (Q5_K) in blk.0.attn_q.weight")
-        assert e.contains("want F32, F16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K, or BF16")
+        assert e.contains("want F32, F16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K, IQ3_S, or BF16")
         assert error_with_type(m, "blk.0.attn_q.weight", 6u8).contains("unsupported tensor type 6 (Q5_0)")
     }
 }
@@ -134,7 +134,7 @@ test "matrix weights take every supported type but not F32" {
     provide { GpuSys } {
         let m = head_1b()?
         // Q4_0 and Q4_K fit inside Q4_1's payload; larger types overlap the next tensor and fail the overlap check, never by type.
-        for ty in [1u8, 2u8, 3u8, 8u8, 12u8, 14u8, 30u8] {
+        for ty in [1u8, 2u8, 3u8, 8u8, 12u8, 14u8, 21u8, 30u8] {
             assert !error_with_type(m, "blk.0.ffn_down.weight", ty).contains("unsupported tensor type")
         }
         assert error_with_type(m, "blk.0.ffn_down.weight", 1u8).contains("overlapping tensor payloads")
@@ -169,7 +169,7 @@ test "rejects a token_embd without an embed kernel" {
         // Q4_1 is smaller than Q6_K, so the header stays valid and the type check answers.
         let e = error_with_type(m, "token_embd.weight", 3u8)
         assert e.contains("token_embd.weight has type 3 (Q4_1)")
-        assert e.contains("want F16, Q4_0, Q8_0, Q4_K, Q6_K, or BF16")
+        assert e.contains("want F16, Q4_0, Q8_0, Q4_K, Q6_K, IQ3_S, or BF16")
         // F32 rows are larger than the file, so claim a file long enough to reach the type check.
         let h = m.head.clone()
         h[type_offset(h, "token_embd.weight")] = 0u8
@@ -215,4 +215,44 @@ test "rejects a truncated file and a bad magic number on disk" {
         assert e_cut.contains("truncated GGUF file")
         assert e_bad.contains("bad magic")
     }
+}
+
+
+priv fn push_test_gguf_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn push_test_gguf_u32(mut b: std.bytes.Bytes, k: str, v: u32) {
+    push_test_gguf_str(mut b, k)
+    b.push_u32_le(4u32)
+    b.push_u32_le(v)
+}
+
+priv fn build_attn_dim_gguf(heads: u32, kv_heads: u32, head_dim: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3u32)
+    b.push_u64_le(0u64)
+    b.push_u64_le(7u64)
+    push_test_gguf_str(mut b, "general.architecture")
+    b.push_u32_le(8u32)
+    push_test_gguf_str(mut b, "llama")
+    push_test_gguf_u32(mut b, "llama.block_count", 1u32)
+    push_test_gguf_u32(mut b, "llama.embedding_length", 64u32)
+    push_test_gguf_u32(mut b, "llama.feed_forward_length", 64u32)
+    push_test_gguf_u32(mut b, "llama.attention.head_count", heads)
+    push_test_gguf_u32(mut b, "llama.attention.head_count_kv", kv_heads)
+    push_test_gguf_u32(mut b, "llama.attention.key_length", head_dim)
+    while (b.len() % 32u64) != 0u64 { b.push_byte(0u8) }
+    b.into_vec()
+}
+
+test "rejects overflowing attention dimensions without trapping" {
+    // q_dim overflows u32 while kv_dim (1 * 65536) fits, exercising the q_dim guard independently.
+    let h_q = build_attn_dim_gguf(65536u32, 1u32, 65536u32)
+    assert parse_error(h_q, h_q.len() + 64u64).contains("attention dimension overflow")
+    // Both q_dim and kv_dim overflow u32.
+    let h_kv = build_attn_dim_gguf(131072u32, 65536u32, 65536u32)
+    assert parse_error(h_kv, h_kv.len() + 64u64).contains("attention dimension overflow")
 }

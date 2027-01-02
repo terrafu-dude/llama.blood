@@ -37,6 +37,101 @@ test "bridge reports errors as text" {
     }
 }
 
+test "argmax reduces the whole vocabulary, including ties across subgroups" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let s = Shape { rows: 1, heads: 24, kv_heads: 8, head_dim: 128, chunk: 256 }
+        let ops = OpsPipes.open(g, s)?
+        let n: u32 = 4096
+        let logits = g.buffer(n.to_u64() * 4)?
+        let token = g.buffer(4)?
+        let input: Vec<u8> = []
+        for i in 0u32..n {
+            let value = if i == 513 || i == 4093 { 2.0f32 } else { 1.0f32 }
+            input.push_u32_le(value.to_bits())
+        }
+        logits.write(0, input)?
+        let e = g.begin()?
+        ops.enc_argmax(e, at(logits, 0), at(token, 0), 1, n)?
+        e.submit()?
+        let _ = e.wait()?
+        let output: [u8; 4] = [0; 4]
+        token.read(0, mut output)?
+        assert std.bytes.load_u32_le(output, 0) == 513
+    }
+}
+
+test "attn_tail covers the full head width and rejects bad widths" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let d: u32 = if g.is_vulkan() { 256 } else { 128 }
+        let s = Shape { rows: 1, heads: 4, kv_heads: 2, head_dim: d, chunk: 256 }
+        let tail = AttnTailPipes.open(g, s)?
+        let attn = AttnPipes.open(g, s)?
+        let q = g.buffer(s.heads.to_u64() * d.to_u64() * 4)?
+        let tk = g.buffer(s.kv_heads.to_u64() * 2 * d.to_u64() * 2)?
+        let tv = g.buffer(s.kv_heads.to_u64() * 2 * d.to_u64() * 2)?
+        let part_o = g.buffer(s.heads.to_u64() * d.to_u64() * 4)?
+        let part_ms = g.buffer(s.heads.to_u64() * 8)?
+        let out = g.buffer(s.heads.to_u64() * d.to_u64() * 4)?
+        let tlen = g.buffer(4)?
+        let q_bytes: Vec<u8> = []
+        let sentinel: Vec<u8> = []
+        for h in 0u32..s.heads {
+            for i in 0u32..d {
+                let qv = if i == d - 1 { 8.0f32 } else { 0.0f32 }
+                q_bytes.push_u32_le(qv.to_bits())
+                sentinel.push_u32_le(99.0f32.to_bits())
+            }
+        }
+        q.write(0, q_bytes)?
+        part_o.write(0, sentinel)?
+        out.write(0, sentinel)?
+        // F16 encodings: 8.0 = 0x4800, -8.0 = 0xC800, 1.0 = 0x3C00, 3.0 = 0x4200.
+        let k_bytes: Vec<u8> = []
+        let v_bytes: Vec<u8> = []
+        for _g in 0u32..s.kv_heads {
+            for t in 0u32..2 {
+                let k_last: u16 = if t == 0 { 0xC800u16 } else { 0x4800u16 }
+                let v_val: u16 = if t == 0 { 0x3C00u16 } else { 0x4200u16 }
+                for i in 0u32..d {
+                    let kv = if i == d - 1 { k_last } else { 0u16 }
+                    k_bytes.push((kv & 0xFF).to_u8())
+                    k_bytes.push((kv >> 8).to_u8())
+                    v_bytes.push((v_val & 0xFF).to_u8())
+                    v_bytes.push((v_val >> 8).to_u8())
+                }
+            }
+        }
+        tk.write(0, k_bytes)?
+        tv.write(0, v_bytes)?
+        let len_bytes: Vec<u8> = []
+        len_bytes.push_u32_le(2u32)
+        tlen.write(0, len_bytes)?
+        let a = AttnParams {
+            prefix_len: 0, prefix_cap: 1, tail_cap: 2, agent_stride: s.kv_heads * 2 * d,
+            n_prefix_parts: 0, n_parts: 1, scale: 1.0f32 / d.to_f32().sqrt(), pos0: 0,
+        }
+        let e = g.begin()?
+        tail.enc_tail(e, s, a, at(q, 0), at(tk, 0), at(tv, 0), at(part_o, 0), at(part_ms, 0), at(tlen, 0))?
+        e.barrier()?
+        attn.enc_merge(e, s, a, at(part_o, 0), at(part_ms, 0), at(out, 0))?
+        e.submit()?
+        let _ = e.wait()?
+        let got: Vec<u8> = Vec.filled(s.heads.to_u64() * d.to_u64() * 4, 0u8)
+        out.read(0, mut got)?
+        for h in 0u32..s.heads {
+            let first = f32.from_bits(std.bytes.load_u32_le(got, h.to_u64() * d.to_u64() * 4))
+            let last = f32.from_bits(std.bytes.load_u32_le(got, (h.to_u64() * d.to_u64() + (d - 1).to_u64()) * 4))
+            assert first > 2.99f32 && first < 3.01f32
+            assert last > 2.99f32 && last < 3.01f32
+        }
+        let bad_shape = Shape { rows: 1, heads: 4, kv_heads: 2, head_dim: 130, chunk: 256 }
+        let err = try { let _p = g.pipeline("attn_tail_b1_r2_d130", bad_shape.consts())?; "" } catch { GpuError { message } => message }
+        assert err.len() > 0
+    }
+}
+
 test "model file maps from the repo root" {
     provide { GpuSys } {
         let g = Gpu.open()?

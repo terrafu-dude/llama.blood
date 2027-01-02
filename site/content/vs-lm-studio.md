@@ -11,7 +11,7 @@ llama.blood is a 2.3 MB open-source engine for your terminal and your code. LM S
 | GPU kernels | **Its own Metal and PTX Tensor Core code** | From llama.cpp and MLX |
 | Your existing GGUF | **Pass the path** | Import it into the app’s model folder |
 | Background service | **None. It runs while you run it** | The app, or the `llmster` daemon |
-| CLI without network code | **Yes, 0 network symbols** ([Windows: only `closesocket`](./privacy.html)) | No, `lms` calls the app |
+| CLI without network code | **Yes, 0 network symbols** ([Windows: 4 Winsock helpers](./privacy.html)) | No, `lms` calls the app |
 | Prompt cache after a restart | **Yes, with `--kv-cache-dir`** on macOS and Linux | [MLX disk cache, cleared on unload](https://lmstudio.ai/blog/mlx-engine-agentic-workloads) |
 | NVIDIA on headless Linux | Yes, tested on L4 and H100 | Yes, with [llmster](https://lmstudio.ai/docs/developer/core/headless) |
 | APIs | OpenAI and Anthropic | OpenAI, Anthropic, and its own |

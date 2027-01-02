@@ -1,4 +1,4 @@
-/// Llama 3, Qwen, and Mistral Tekken BPE tokenizer read from the GGUF header. A port of tests/ref_tokenizer.py.
+/// Llama 3, Qwen, Mistral Tekken and Muse Glimmer BPE tokenizer read from the GGUF header. A port of tests/ref_tokenizer.py.
 /// The token ID is the merge rank: in these vocabularies a lower ID is always an earlier merge.
 /// `check_merges` verifies that against the file's merge list when the tokenizer is built.
 namespace bcpp
@@ -23,19 +23,19 @@ pub struct Tokenizer {
     pub eos: u32
     /// Whether a prompt starts with BOS.
     pub add_bos: bool
-    /// Most digits in one pre-token: 3 for Llama 3, 1 for Qwen and Tekken.
+    /// Most digits in one pre-token: 3 for Llama 3 and Glimmer, 1 for Qwen and Tekken.
     pub max_digits: u64
     /// End-of-generation tokens: `eos` plus the turn and text end markers the vocabulary has.
     pub eog: Vec<u32>
-    /// Splits words where the case changes, as Inkling 2 and Tekken do. See `split_end_cased`.
+    /// Splits words where the case changes, as Inkling 2, Glimmer and Tekken do. See `split_end_cased`.
     pub cased: bool = false
-    /// Whether a cased word takes the English contraction after it: Inkling 2 yes, Tekken no.
+    /// Whether a cased word takes the English contraction after it: Inkling 2 and Glimmer yes, Tekken no.
     pub cased_suffix: bool = false
 }
 
 /// Special tokens that end a turn or the text, in the models we know.
 priv fn eog_names() -> Vec<str> {
-    ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_turn>", "<eos>"]
+    ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|eot|>", "<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_turn>", "<eos>"]
 }
 
 /// Holds back an incomplete UTF-8 sequence at the end of one token until the next token completes it.
@@ -149,6 +149,9 @@ priv fn check_merges(head: [u8], rank: Map<Vec<u8>, u32>) fails { GpuError } {
     let .Some(merges) = gguf.get_array_info(head, "tokenizer.ggml.merges") else {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.merges" }
     }
+    if merges.elem_type != .String {
+        fail GpuError { message: "bad tokenizer.ggml.merges array" }
+    }
     let pos = merges.data_offset
     let last: u32 = 0
     let key: Vec<u8> = []
@@ -173,18 +176,23 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
     let .Some(pre) = gguf.get_str(head, "tokenizer.ggml.pre") else {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.pre" }
     }
-    let max_digits: u64 = match pre {
-        "llama-bpe" => 3
-        "qwen2" | "tekken" => 1
-        _ => fail GpuError { message: "unsupported pre-tokenizer $pre, want llama-bpe, qwen2, or tekken" }
+    let (max_digits, cased, cased_suffix) = match pre {
+        "llama-bpe" => (3u64, false, false)
+        "qwen2" => (1u64, false, false)
+        "tekken" => (1u64, true, false)
+        "inkling2" | "gpt-4o" | "llama4" => (3u64, true, true)
+        _ => fail GpuError { message: "unsupported pre-tokenizer $pre, want llama-bpe, qwen2, tekken, inkling2, gpt-4o, or llama4" }
     }
     let .Some(toks) = gguf.get_array_info(head, "tokenizer.ggml.tokens") else {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.tokens" }
     }
+    if toks.elem_type != .String {
+        fail GpuError { message: "bad tokenizer.ggml.tokens array" }
+    }
     let .Some(types) = gguf.get_array_info(head, "tokenizer.ggml.token_type") else {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.token_type" }
     }
-    if types.count != toks.count || types.data_offset + 4 * types.count > head.len() {
+    if (types.elem_type != .Int32 && types.elem_type != .Uint32) || types.count != toks.count || types.data_offset > head.len() || types.count > (head.len() - types.data_offset) / 4 {
         fail GpuError { message: "bad tokenizer.ggml.token_type array" }
     }
     let rank: Map<Vec<u8>, u32> = Map.new()
@@ -224,7 +232,8 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
         add_bos: adds_bos(head),
         max_digits: max_digits,
         eog: [],
-        cased: pre == "tekken",
+        cased: cased,
+        cased_suffix: cased_suffix,
     }
     let nv = tok.vocab.len()
     if tok.bos.to_u64() >= nv { fail GpuError { message: "BOS token ${tok.bos} is outside the vocabulary of $nv tokens" } }

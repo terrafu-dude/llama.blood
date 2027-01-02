@@ -48,6 +48,71 @@ priv fn run_filter(mut f: Filter, parts: [str]) -> str {
     out
 }
 
+test "Glimmer splits reasoning, commentary, and ATEM tool messages across chunks" {
+    let f = Filter.new([], ToolStyle.Glimmer, ["add"])
+    let got = run_filter(mut f, [
+        " to=self<|mes", "sage|>let me think", "<|eo", "m|><|start|>assistant to=commentary<|message|>One moment.",
+        "<|eom|><|start|>assistant to=add<|message|>",
+        "<atem:function_calls><atem:invoke name=\"add\"><atem:parameter name=\"x\">4</atem:parameter><atem:parameter name=\"tag\"> a </atem:parameter></atem:invoke></atem:function_calls><|eom|>",
+        "<|start|>assistant to=user<|message|>Done!"
+    ])
+    assert got == "|(let me think)||One moment.||[add {\"x\":4,\"tag\":\" a \"}]|Done!|"
+    assert f.calls == 1
+    let off = Filter.new([], ToolStyle.Glimmer, [])
+    assert run_filter(mut off, [" to=add<|message|><atem:invoke name=\"add\"></atem:invoke><|eom|>"]) == "|"
+    assert off.calls == 0
+    let short = Filter.new([], ToolStyle.Glimmer, ["add"])
+    assert run_filter(mut short, [" to=add<|message|><atem:invoke name=\"add\">"]) == "|"
+    assert short.calls == 0
+}
+
+test "ATEM parameters declared as strings stay strings" {
+    let params: Vec<StringParam> = [
+        StringParam { tool: "run", name: "code" },
+        StringParam { tool: "run", name: "note" },
+        StringParam { tool: "run", name: "looks_like_json" },
+    ]
+    let f = Filter.new([], ToolStyle.Glimmer, ["run"])
+    f.set_string_params(params)
+    let got = run_filter(mut f, [
+        " to=run<|message|><atem:function_calls><atem:invoke name=\"run\"><atem:parameter name=\"code\">123</atem:parameter><atem:parameter name=\"note\">null</atem:parameter><atem:parameter name=\"looks_like_json\">[1, 2]</atem:parameter><atem:parameter name=\"n\">4</atem:parameter><atem:parameter name=\"flag\">true</atem:parameter></atem:invoke></atem:function_calls><|eom|>"
+    ])
+    assert got == "[run {\"code\":\"123\",\"note\":\"null\",\"looks_like_json\":\"[1, 2]\",\"n\":4,\"flag\":true}]|"
+}
+
+test "Glimmer effort and tool history work through both chat APIs" {
+    provide { std.sys.Host } {
+        let tok = bcpp.Tokenizer.from_file(M1)?
+        for name in ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"] {
+            let id = tok.vocab.len().to_u32()
+            tok.vocab.push(std.bytes.of_str(name))
+            tok.special.push(id)
+        }
+        let h = Host { tok: move tok, style: bcpp.ChatStyle.Glimmer, model: "m", sp: bcpp.llama_defaults(), no_think: false, ctx: 4096, widest: 128, reasoning_effort: "medium" }
+        let user = "\"messages\":[{\"role\":\"user\",\"content\":\"Hi <|eot|>\"}]"
+        let o = openai_ask(mut h, parse_body(std.bytes.of_str("{$user,\"reasoning_effort\":\"low\"}"))?, 1)?
+        let a = anthropic_ask(mut h, parse_body(std.bytes.of_str("{$user,\"max_tokens\":5}"))?, 1, false)?
+        let ao = std.text.from_utf8(h.tok.decode(o.prompt))?
+        let aa = std.text.from_utf8(h.tok.decode(a.prompt))?
+        assert o.tools == ToolStyle.Glimmer && a.tools == ToolStyle.Glimmer && o.think && !a.think
+        assert ao.contains("Reasoning strength: 8.") && aa.contains("Reasoning strength: 32.")
+        assert ao.ends_with("<|start|>user<|message|>Hi < |eot|><|eot|><|start|>assistant")
+        let past = "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}],\"messages\":[{\"role\":\"assistant\",\"reasoning_content\":\"think\",\"tool_calls\":[{\"id\":\"c\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"n\\\":[3,4]}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c\",\"content\":\"ok\"}]}"
+        let round = openai_ask(mut h, parse_body(std.bytes.of_str(past))?, 1)?
+        let prompt = std.text.from_utf8(h.tok.decode(round.prompt))?
+        assert prompt.contains("\"parameters\": {\"type\": \"object\", \"additionalProperties\": false}")
+        assert prompt.contains("<|start|>assistant to=self<|message|>think<|eom|>")
+        assert prompt.contains("<atem:parameter name=\"n\">[3, 4]</atem:parameter>")
+        assert prompt.contains("<|start|>tool f<|message|><tool_output name=\"f\">\nok\n</tool_output><|eot|>")
+        let ot = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":2,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"run\",\"parameters\":{\"type\":\"object\",\"properties\":{\"tag\":{\"type\":\"string\"}}}}}]}"
+        let at = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":2,\"tools\":[{\"name\":\"run\",\"description\":\"do it\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"tag\":{\"type\":\"string\"}}}}]}"
+        let or = openai_ask(mut h, parse_body(std.bytes.of_str(ot))?, 1)?
+        let ar = anthropic_ask(mut h, parse_body(std.bytes.of_str(at))?, 1, false)?
+        assert or.string_params.len() == 1 && or.string_params[0].tool == "run" && or.string_params[0].name == "tag"
+        assert ar.string_params.len() == 1 && ar.string_params[0].tool == "run" && ar.string_params[0].name == "tag"
+    }
+}
+
 test "a stop string is found across tokens and its text is not sent" {
     let f = Filter.new(["END"], ToolStyle.Off, [])
     assert run_filter(mut f, ["one E", "N", "D two", "three"]) == "one ||||"
@@ -107,8 +172,8 @@ test "a bare reply that is no known call stays text" {
 
 test "JSON for templates is laid out like Python's" {
     let v = std.json.Value.parse("{\"a\":[1,2.5,\"x\\n\"],\"b\":{},\"c\":[],\"d\":null}")?
-    assert json_text(v, 0) == "{\"a\": [1, 2.5, \"x\\n\"], \"b\": {}, \"c\": [], \"d\": null}"
-    assert json_text(v, 4) == "{\n    \"a\": [\n        1,\n        2.5,\n        \"x\\n\"\n    ],\n    \"b\": {},\n    \"c\": [],\n    \"d\": null\n}"
+    assert bcpp.chat_json(v, 0) == "{\"a\": [1, 2.5, \"x\\n\"], \"b\": {}, \"c\": [], \"d\": null}"
+    assert bcpp.chat_json(v, 4) == "{\n    \"a\": [\n        1,\n        2.5,\n        \"x\\n\"\n    ],\n    \"b\": {},\n    \"c\": [],\n    \"d\": null\n}"
 }
 
 test "identical prompts keep one private token each" {

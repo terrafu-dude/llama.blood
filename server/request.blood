@@ -16,11 +16,18 @@ pub struct Host {
     /// How a request without sampling fields draws.
     pub sp: bcpp.SampleParams
     pub no_think: bool
+    pub reasoning_effort: str = ""
     /// Most tokens a prompt may have.
     pub ctx: u32
     /// Longest token in bytes, to refuse a hopeless prompt before it is tokenized.
     pub widest: u64
     pub last: bcpp.ChatLast = bcpp.ChatLast {}
+}
+
+/// A tool parameter that its schema declares as a string.
+pub struct StringParam {
+    pub tool: str
+    pub name: str
 }
 
 /// A checked generation request.
@@ -35,10 +42,33 @@ pub struct Ask {
     pub usage: bool
     pub tools: ToolStyle
     pub names: Vec<str>
+    /// Parameters declared as strings, so ATEM text keeps its type.
+    pub string_params: Vec<StringParam> = []
     /// Go on after the token that ends the reply, for benchmarks with a fixed length. Only Inkling 2 has this.
     pub ignore_eos: bool
     /// Anthropic: the client wants to see the thinking.
     pub think: bool
+}
+
+/// Parameters declared as strings by OpenAI-style tool objects.
+pub fn tool_string_params(tools: [std.json.Value]) -> Vec<StringParam> {
+    let out: Vec<StringParam> = []
+    for t in tools {
+        let .Some(f) = field(t, "function") else { continue }
+        let .Some(nv) = field(f, "name") else { continue }
+        let tool = nv.as_str() ?? ""
+        if tool.is_empty() { continue }
+        let .Some(parameters) = field(f, "parameters") else { continue }
+        let .Some(properties) = field(parameters, "properties") else { continue }
+        if properties is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                if field(values[i], "type") is .Some(tv) && tv.as_str() == .Some("string") {
+                    out.push(StringParam { tool: tool.clone(), name: keys[i].clone() })
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A longer run without a space costs too much time in BPE.
@@ -157,7 +187,7 @@ pub fn add_message(h: Host, role: bcpp.ChatRole, name: str, content: std.json.Va
 }
 
 /// The arguments of an earlier tool call as the template of the model prints them.
-pub fn call_args(h: Host, args: std.json.Value) -> str { if h.style == bcpp.ChatStyle.Inkling { json_sorted(args, false) } else { json_text(args, 0) } }
+pub fn call_args(h: Host, args: std.json.Value) -> str { if h.style == bcpp.ChatStyle.Inkling { json_sorted(args, false) } else { bcpp.chat_json(args, 0) } }
 
 /// A tool call that the conversation has already, to find the name for its result.
 pub struct Called { pub id: str, pub name: str }
@@ -171,10 +201,12 @@ pub fn called(calls: [Called], v: std.json.Value, key: str) -> str {
 }
 
 /// The value `x` of a field with the thinking effort, checked, or an empty string when it is absent.
-pub fn effort_of(x: Option<std.json.Value>) -> str fails { Refused } {
+pub fn effort_of(h: Host, x: Option<std.json.Value>) -> str fails { Refused } {
     let .Some(v) = x else { return "" }
     let .Some(name) = v.as_str() else { fail bad("the effort must be a string") }
-    let _level = bcpp.ink_effort(name) catch { bcpp.GpuError { message } => fail bad(message) }
+    try {
+        if h.style == bcpp.ChatStyle.Glimmer { let _ = bcpp.glimmer_strength(name)? } else { let _ = bcpp.ink_effort(name)? }
+    } catch { bcpp.GpuError { message } => fail bad(message) }
     name
 }
 
@@ -186,8 +218,9 @@ pub fn old_reply(style: bcpp.ChatStyle, text: str) -> str {
     text[i + 8..text.len()].trim_start()
 }
 
-/// The tool style of the loaded model, `Off` when there are no tools.
+/// Glimmer always routes recipients, even in a chat without tools.
 pub fn tool_style(style: bcpp.ChatStyle, n_tools: u64) -> ToolStyle {
+    if style == bcpp.ChatStyle.Glimmer { return ToolStyle.Glimmer }
     // Inkling 2 marks a call with tokens, which `Gen.read` knows.
     if n_tools == 0 || style == bcpp.ChatStyle.Inkling { return ToolStyle.Off }
     if style == bcpp.ChatStyle.Llama3 { ToolStyle.Bare } else { ToolStyle.Tagged }
@@ -208,12 +241,12 @@ priv fn longest_run(s: str) -> u64 {
     best
 }
 
-/// Prompt tokens for a conversation. `tools` are OpenAI-style tool objects. Only Inkling 2 has an `effort`.
+/// Prompt tokens for a conversation. `tools` are OpenAI-style tool objects.
 pub fn build_prompt(mut h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_think: bool, effort: str) -> Vec<u32> fails { Refused } {
     if msgs.len() == 0 { fail bad("messages must not be empty") }
     let indent: u64 = if h.style == bcpp.ChatStyle.Llama3 { 4 } else { 0 }
     let ink = h.style == bcpp.ChatStyle.Inkling
-    let texts: Vec<str> = [if ink { ink_tool(t) } else { json_text(t, indent) } for t in tools]
+    let texts: Vec<str> = [if ink { ink_tool(t) } else { bcpp.chat_json(t, indent) } for t in tools]
     let bytes: u64 = 0
     let run: u64 = 0
     for m in msgs {
@@ -232,7 +265,9 @@ pub fn build_prompt(mut h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], 
     if least > h.ctx.to_u64() { fail bad("the prompt has at least $least tokens, more than the context size of ${h.ctx}") }
     if run > MAX_RUN { fail bad("the prompt has $run bytes in a row without a space, more than the limit of $MAX_RUN") }
     let ids = try {
-        if ink { bcpp.ink_chat_encode_after(h.tok, mut h.last, msgs, if texts.len() > 0 { "[${std.text.join(texts, ",")}]" } else { "" }, if effort == "" && no_think { "none" } else { effort })? } else { bcpp.chat_encode_tools(h.tok, h.style, msgs, texts)? }
+        if ink { bcpp.ink_chat_encode_after(h.tok, mut h.last, msgs, if texts.len() > 0 { "[${std.text.join(texts, ",")}]" } else { "" }, if effort == "" && no_think { "none" } else { effort })? }
+        else if h.style == bcpp.ChatStyle.Glimmer { bcpp.chat_encode_glimmer(h.tok, msgs, texts, if effort.is_empty() { h.reasoning_effort } else { effort })? }
+        else { bcpp.chat_encode_tools(h.tok, h.style, msgs, texts)? }
     } catch { bcpp.GpuError { message } => fail bad(message) }
     if no_think && h.style == bcpp.ChatStyle.ChatMl {
         bcpp.chat_no_think(h.tok, h.style, mut ids) catch { bcpp.GpuError { message } => fail bad(message) }
