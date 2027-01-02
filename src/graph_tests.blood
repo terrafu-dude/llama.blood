@@ -174,11 +174,19 @@ test "row sizes switch on the same buffers and a truncated prefix is reused" {
     }
 }
 
+test "the tail rows of 16 agents fit u32 where their element offsets do not" {
+    // `agents -n 9984` on 3B: 28 layers, 8 KV heads, 10048 tail slots, and a head size of 128.
+    let agent_rows: u32 = 28 * 8 * 10048
+    assert tail_row(agent_rows, 0, 1) == 0
+    assert tail_row(agent_rows, 15, 10048) == 33_771_327
+    assert tail_row(agent_rows, 15, 10048).to_u64() * 128 > 4_294_967_295u64
+}
+
 test "Graph.open rejects tail KV caches that exceed u32 element indexing" {
     provide { GpuSys } {
         let g = Gpu.open()?
         let m = Model.open(g, GM1)?
-        let e = try { let _x = Graph.open(g, m, 16, 40000, 16)?; "none" } catch { GpuError { message } => message }
+        let e = try { let _x = Graph.open(g, m, 16, 600000, 16)?; "none" } catch { GpuError { message } => message }
         assert e.contains("u32 element index limit")
     }
 }

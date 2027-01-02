@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430" role="img" aria-label="llama.blood Vulkan 1.3 BDA and DFlash2 speculative decoding architecture">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .panel { fill: #161b22; stroke: #30363d; stroke-width: 1.2; rx: 10; }
+      .box { fill: #1c222b; stroke: #3b4450; stroke-width: 1.2; rx: 8; }
+      .accent { fill: #2a1216; stroke: #e81728; stroke-width: 1.5; rx: 8; }
+      .blue { fill: #122133; stroke: #388bfd; stroke-width: 1.4; rx: 8; }
+      .green { fill: #11261c; stroke: #3fb950; stroke-width: 1.4; rx: 8; }
+      .title { font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+      .sub { font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .h2 { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+      .label { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .mono { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #c9d1d9; }
+      .muted { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #8b949e; }
+      .badge-red { font: 700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #ff7b72; }
+      .badge-blue { font: 700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #79c0ff; }
+      .badge-green { font: 700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #7ee787; }
+      .arrow { stroke: #8b949e; stroke-width: 1.6; fill: none; marker-end: url(#arr); }
+      .arrow-red { stroke: #e81728; stroke-width: 1.8; fill: none; marker-end: url(#arr-red); }
+      .arrow-blue { stroke: #58a6ff; stroke-width: 1.6; fill: none; marker-end: url(#arr-blue); }
+      .arrow-green { stroke: #3fb950; stroke-width: 1.6; fill: none; marker-end: url(#arr-green); }
+      .dash { stroke-dasharray: 5 4; }
+    </style>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b949e"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#e81728"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950"/>
+    </marker>
+  </defs>
+
+  <rect width="920" height="430" rx="12" class="bg"/>
+
+  <!-- Header -->
+  <text x="24" y="34" class="title">Vulkan 1.3 BDA + XMX + DFlash2 Speculative Pipeline</text>
+  <text x="24" y="54" class="sub">Zero descriptor sets · 64-bit Buffer Device Address push constants · Shared GPU weights · On-GPU hidden-state tapping</text>
+
+  <!-- Left panel: Target Model -->
+  <rect x="24" y="72" width="446" height="248" class="panel"/>
+  <text x="40" y="96" class="h2">Target Graph (Muse Glimmer 1.5 30B · 52 Layers)</text>
+  <text x="40" y="113" class="badge-red">Q4_K unified WC buffer (15.7 GB via 64-bit BDA)</text>
+
+  <!-- Target boxes -->
+  <rect x="40" y="126" width="194" height="58" class="box"/>
+  <text x="52" y="146" class="label">Shared Weights</text>
+  <text x="52" y="163" class="mono">token_embd.weight</text>
+  <text x="52" y="177" class="mono">output.weight (202K)</text>
+
+  <rect x="252" y="126" width="202" height="58" class="accent"/>
+  <text x="264" y="146" class="label">XMX + SIMD32 Kernels</text>
+  <text x="264" y="163" class="mono">pre: XMX 64×64×64 (SG16)</text>
+  <text x="264" y="177" class="mono">r1: SIMD32 · r8/r16: XMX</text>
+
+  <rect x="40" y="200" width="414" height="52" class="box"/>
+  <text x="52" y="220" class="label">52 Transformer Layers (SWA 2048 + NoPE global, QK-Norm, attn_gate)</text>
+  <text x="52" y="238" class="mono">verify_step([cur, d₁..d₁₅]) → 1..16 tokens in one pass + tap_copy</text>
+
+  <rect x="40" y="264" width="200" height="42" class="green"/>
+  <text x="52" y="282" class="label">GPU Argmax Verification</text>
+  <text x="52" y="298" class="badge-green">Compare proposed IDs to target argmax</text>
+
+  <rect x="254" y="264" width="200" height="42" class="blue"/>
+  <text x="266" y="282" class="label">On-GPU Feature Tap</text>
+  <text x="266" y="298" class="badge-blue">layers [2, 14, 26, 38, 50]</text>
+
+  <!-- Right panel: DFlash2 Drafter -->
+  <rect x="498" y="72" width="398" height="248" class="panel"/>
+  <text x="514" y="96" class="h2">DFlash2 Drafter (2.8B · 5 Layers)</text>
+  <text x="514" y="113" class="badge-blue">Shared target embedding and vocabulary weights</text>
+
+  <rect x="514" y="126" width="366" height="46" class="blue"/>
+  <text x="526" y="146" class="label">1. Context KV Injection (DFlash.inject)</text>
+  <text x="526" y="162" class="mono">fc (33280→6656) → enc_norm → 5× K/V + split-RoPE</text>
+
+  <rect x="514" y="186" width="366" height="58" class="box"/>
+  <text x="526" y="206" class="label">2. Non-Causal Block Diffusion (B = 16)</text>
+  <text x="526" y="222" class="mono">[anchor, MASK×15] → 5× (dflash_conv + SWA attn + FFN)</text>
+  <text x="526" y="236" class="muted">reuses target token_embd &amp; output.weight directly on GPU</text>
+
+  <rect x="514" y="258" width="366" height="48" class="green"/>
+  <text x="526" y="278" class="label">3. GPU Top-16 + Pairwise Selector Walk</text>
+  <text x="526" y="295" class="mono">topk16 + selector_hidden → cand[1..15] (stop if p &lt; p_min)</text>
+
+  <!-- Arrows connecting Target <-> DFlash2 -->
+  <!-- Shared weights arrow -->
+  <path d="M 234 155 L 246 155" class="arrow"/>
+  <!-- Tap -> Inject -->
+  <path d="M 454 285 L 484 285 L 484 149 L 512 149" class="arrow-blue"/>
+  <!-- Draft -> Verify loop -->
+  <path d="M 697 306 L 697 350 L 247 350 L 247 254" class="arrow-green"/>
+  <!-- Verify -> Argmax -->
+  <path d="M 140 252 L 140 262" class="arrow"/>
+  <!-- Verify -> Tap -->
+  <path d="M 354 252 L 354 262" class="arrow-blue"/>
+  <!-- Inject -> Diffusion -->
+  <path d="M 697 172 L 697 184" class="arrow"/>
+  <!-- Diffusion -> Selector -->
+  <path d="M 697 244 L 697 256" class="arrow"/>
+
+  <!-- Bottom loop caption bar -->
+  <rect x="24" y="336" width="872" height="72" class="panel"/>
+  <rect x="40" y="348" width="276" height="48" class="box"/>
+  <text x="52" y="368" class="badge-blue">STEP A · TAP &amp; INJECT</text>
+  <text x="52" y="385" class="mono">Confirmed tokens → tap_buf → ctx K/V</text>
+
+  <rect x="330" y="348" width="268" height="48" class="box"/>
+  <text x="342" y="368" class="badge-green">STEP B · DRAFT BLOCK</text>
+  <text x="342" y="385" class="mono">[cur, MASK×15] → up to 15 draft IDs</text>
+
+  <rect x="612" y="348" width="268" height="48" class="box"/>
+  <text x="624" y="368" class="badge-red">STEP C · VERIFY &amp; ADVANCE</text>
+  <text x="624" y="385" class="mono">1..16 tokens verified → emit n_acc + 1</text>
+
+  <path d="M 316 372 L 328 372" class="arrow"/>
+  <path d="M 598 372 L 610 372" class="arrow"/>
+</svg>

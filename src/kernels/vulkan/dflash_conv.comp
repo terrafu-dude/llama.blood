@@ -1,0 +1,46 @@
+#version 450
+#include "common.glsl"
+
+// DFlash2 dynamic grouped causal depthwise convolution (kernel_size=2, single block of n_rows).
+// hidden: [n_rows, n_embd]
+// dyn:    [n_rows, 2 (side), 2 (tap), n_groups] where n_groups = n_embd / group_size
+// base:   [2 (side), 2 (tap), n_embd]
+// out[t, c] = (dyn[t, side, 0, c/G] + base[side, 0, c]) * hidden[t, c]
+//           + (t > 0 ? (dyn[t, side, 1, c/G] + base[side, 1, c]) * hidden[t-1, c] : 0)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t hidden;
+    uint64_t dyn;
+    uint64_t base;
+    uint64_t out_buf;
+    uint n_rows;
+    uint n_embd;
+    uint group_size;
+    uint side;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint total = pc.n_rows * pc.n_embd;
+    if (i >= total) return;
+    uint t = i / pc.n_embd;
+    uint c = i - t * pc.n_embd;
+    uint n_groups = pc.n_embd / pc.group_size;
+    uint g = c / pc.group_size;
+
+    uint64_t dyn_row = uint64_t(t) * uint64_t(4u * n_groups) + uint64_t(pc.side) * uint64_t(2u * n_groups);
+    uint64_t base_side = uint64_t(pc.side) * uint64_t(2u * pc.n_embd);
+
+    float w0 = F32Buf(pc.dyn + (dyn_row + uint64_t(g)) * 4ul).d[0]
+             + F32Buf(pc.base + (base_side + uint64_t(c)) * 4ul).d[0];
+    float acc = w0 * F32Buf(pc.hidden + uint64_t(i) * 4ul).d[0];
+
+    if (t > 0u) {
+        float w1 = F32Buf(pc.dyn + (dyn_row + uint64_t(n_groups + g)) * 4ul).d[0]
+                 + F32Buf(pc.base + (base_side + uint64_t(pc.n_embd + c)) * 4ul).d[0];
+        uint64_t prev_idx = uint64_t(t - 1u) * uint64_t(pc.n_embd) + uint64_t(c);
+        acc = fma(w1, F32Buf(pc.hidden + prev_idx * 4ul).d[0], acc);
+    }
+    F32BufRW(pc.out_buf + uint64_t(i) * 4ul).d[0] = acc;
+}

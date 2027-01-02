@@ -266,7 +266,7 @@ Activations are `float`. `n` is the row count of the call.
 
 - `part_o` is `float [n_parts, B, H, D]`. `part_ms` is `float2 [n_parts, B, H]` holding `(m, z)`.
 - For `VecParams`: `embed_q6_K` uses `n = E` and `row_bytes` of the weight, `argmax` uses `n = V`, and `swiglu` and `add` use `n` as the total element count.
-- `kv_store` rotates K, converts both to `half`, and writes row `i`, head `g` at element `row_base[i] + g*head_stride`. Shared: `row_base = p*D`, `head_stride = P*D`. Tail: `row_base = a*agent_stride + t*D`, `head_stride = T*D`.
+- `kv_store` rotates K, converts both to `half`, and writes row `i`, head `g` at element `row_base[i]*row_unit + g*head_stride`. `row_unit` is a `uint` at index 8, and the engine sets it to `D`. Shared: `row_base = p`, `head_stride = P*D`. Tail: `row_base = a*L*G*T + t`, `head_stride = T*D`.
 
 ### 4.7 The math
 

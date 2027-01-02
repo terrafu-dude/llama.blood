@@ -1,4 +1,4 @@
-/// Llama or Qwen3 model: config, the mapped file as one Metal buffer, the GGUF header bytes, and every weight.
+/// GGUF model config, the mapped weight buffer, and the header bytes.
 namespace bcpp
 
 @derive(Copy)
@@ -19,6 +19,16 @@ pub struct Config {
     pub data_offset: u64
     /// Most tokens the model was trained for, or 0 when the file does not say.
     pub context_length: u32
+    /// Muse Glimmer: weightless RMS norm right after token embedding lookup.
+    pub embd_rms_norm: bool = false
+    /// Muse Glimmer: eps for post-attention and post-FFN RMS norms (1e-8).
+    pub post_norm_eps: f32 = 0.0f32
+    /// Sliding window size on SWA layers (0 when unused).
+    pub swa_window: u32 = 0
+    /// Final logit multiplier (1.0 when unused).
+    pub logit_scale: f32 = 1.0f32
+    /// Final logit tanh softcap (0.0 when unused).
+    pub final_logit_softcapping: f32 = 0.0f32
 }
 
 /// Fails when `prompt` tokens plus `n` new ones do not fit the model's context. A file without a
@@ -32,7 +42,7 @@ pub fn Config.check_context(c: Config, prompt: u64, n: u32) -> () fails { GpuErr
 }
 
 /// The weights of one transformer block. `off` is an absolute byte offset into the model buffer.
-/// An absent tensor has `n_in == 0`: `attn_q_norm` and `attn_k_norm` exist only in Qwen3.
+/// An absent tensor has `n_in == 0`: `attn_q_norm` and `attn_k_norm` exist in Qwen3 and Muse Glimmer.
 @derive(Copy)
 pub struct Layer {
     pub attn_norm: TensorRef
@@ -41,11 +51,16 @@ pub struct Layer {
     pub attn_q: TensorRef
     pub attn_k: TensorRef
     pub attn_v: TensorRef
+    pub attn_gate: TensorRef
     pub attn_output: TensorRef
+    pub attn_post_norm: TensorRef
     pub ffn_norm: TensorRef
     pub ffn_gate: TensorRef
     pub ffn_up: TensorRef
     pub ffn_down: TensorRef
+    pub ffn_post_norm: TensorRef
+    pub is_swa: bool
+    pub has_rope: bool
 }
 
 /// `output` is `token_embd` when the file has no `output.weight`. `rope_freqs` is absent (`n_in == 0`)
@@ -104,7 +119,7 @@ pub fn Model.info_text(m: Model) -> str {
     s.push("head_dim ${c.head_dim}\nn_vocab ${c.n_vocab}\nbos ${c.bos}\neos ${c.eos}\n")
     s.push("rope_base_bits ${c.rope_base.to_bits()}\nnorm_eps_bits ${c.norm_eps.to_bits()}\ndata_offset ${c.data_offset}\n")
     s.push("tensors ${m.refs.len()}\n")
-    for ty in [0u32, 2u32, 3u32, 14u32, 1u32, 8u32, 12u32, 30u32] {
+    for ty in [0u32, 2u32, 3u32, 14u32, 1u32, 8u32, 12u32, 21u32, 30u32] {
         let count: u64 = 0
         for r in m.refs { if r.ggml_type == ty { count += 1 } }
         if count > 0 { s.push("type $ty count $count\n") }

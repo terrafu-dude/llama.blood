@@ -14,13 +14,12 @@ Package {
             frameworks: ["Metal", "Foundation"]
         }
         linux: Link {
-            // hip_bridge.c probes at run time: NVIDIA driver first, else the AMD runtime.
-            // cuda_bridge.c joins in with renamed exports (see its BC_CUDA_RENAMED block);
-            // -DBC_CUDA_RENAMED must match the prefix in src/hip_bridge.c.
-            c_sources: ["hip_bridge.c", "cuda_bridge.c"]
+            // linux_bridge.c selects Vulkan when tools/build_vulkan.sh generated kernels_spv.h,
+            // otherwise hip_bridge.c (which probes NVIDIA CUDA first, then AMD ROCm/HIP).
+            c_sources: ["linux_bridge.c", "cuda_bridge.c"]
             include_dirs: ["."]
             c_flags: ["-std=gnu23", "-O2", "-Wall", "-Wextra", "-Werror", "-DBC_CUDA_RENAMED=cb_cuda_"]
-            libs: ["dl"]
+            libs: ["dl", "pthread"]
         }
         windows: Link {
             c_sources: ["cuda_bridge.c"]

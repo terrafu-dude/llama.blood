@@ -14,7 +14,7 @@
 //   rms_norm             x w out NormParams                                         n; 256
 //   add_rms_norm         x res w out NormParams                                     n; 256
 //   rope_q[_split]       q_in q_out inv_freq pos RopeParams{.., 0}                  ceil(H*D/2/64), n; 64
-//   kv_store[_split]     k v k_cache v_cache inv_freq pos row_base RopeParams       ceil(G*D/2/64), n; 64
+//   kv_store[_split]     k v k_cache v_cache inv_freq pos row_base RopeParams u32 row_unit  ceil(G*D/2/64), n; 64
 //   swiglu, add          a b out VecParams{count, 1, 0}                             ceil(count/4/256); 256
 //   argmax               logits tokens VecParams{n_vocab, n_rows, 0}                n_rows; 1024
 //   attn_prefix_b*_r*_d* q k v part_o part_ms AttnParams                            2 if rows is 16 else 1, G, n_prefix_parts; D
@@ -31,18 +31,19 @@
 #include <float.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "iq3.cuh"
 
 // The five Metal function constants.
 struct Consts { uint32_t rows, heads, kv_heads, head_dim, chunk; };
 
 // The same fields as in ../common.metal.
 struct MmParams { uint32_t n_in, n_out, n_rows, row_bytes; };
-struct AttnParams { uint32_t prefix_len, prefix_cap, tail_cap, agent_stride, n_prefix_parts, n_parts; float scale; uint32_t pos0; };
+struct AttnParams { uint32_t prefix_len, prefix_cap, tail_cap, agent_stride, n_prefix_parts, n_parts; float scale; uint32_t pos0, swa_window; };
 struct NormParams { uint32_t n_rows, n_embd; float eps; };
 struct RopeParams { uint32_t n_rows, n_heads, head_dim, head_stride; };
 struct VecParams { uint32_t n, n_rows, row_bytes; };
 
-static_assert(sizeof(Consts) == 20 && sizeof(MmParams) == 16 && sizeof(AttnParams) == 32, "parameter layout");
+static_assert(sizeof(Consts) == 20 && sizeof(MmParams) == 16 && sizeof(AttnParams) == 36, "parameter layout");
 static_assert(sizeof(NormParams) == 12 && sizeof(RopeParams) == 16 && sizeof(VecParams) == 12, "parameter layout");
 
 // Blocks are only 2-byte aligned.
@@ -128,6 +129,27 @@ struct Q8_0 {
             out[i] = (float)(int8_t)(q0 >> (8 * i)) * d;
             out[4 + i] = (float)(int8_t)(q1 >> (8 * i)) * d;
         }
+    }
+};
+
+// 110 bytes per 256 weights: a half scale d, 64 bytes with the low 8 bits of 64 codes, 8 bytes with their
+// ninth bits, 32 bytes of signs (one bit per weight), and 4 bytes with 8 4-bit scales, one per run of 32
+// weights. A code names 4 magnitudes in iq3s_grid. A weight is d * (1 + 2 * scale) * magnitude, negative
+// when its sign bit is set. Only CUDA decodes this type.
+struct IQ3_S {
+    // The scale of run `run` of the block at `b`.
+    static __device__ __forceinline__ float scale(const uint8_t *b, uint32_t run) {
+        return load_half(b) * (float)(1u + 2u * (b[106 + run / 2] >> (4 * (run & 1)) & 15u));
+    }
+    static __device__ __forceinline__ void decode8(const uint8_t *row, uint32_t k, uint32_t part, float *out) {
+        const uint8_t *b = row + (size_t)(k / 256) * 110;
+        const uint32_t run = k % 256 / 32, signs = b[74 + 4 * run + part], high = b[66 + run];
+        const float d = scale(b, run);
+        for (uint32_t i = 0; i < 2; i++) {
+            const uint32_t c = 2 * part + i;
+            codes_u8(iq3s_grid[b[2 + 8 * run + c] | (high >> c & 1u) << 8], out + 4 * i);
+        }
+        for (uint32_t i = 0; i < 8; i++) out[i] *= signs >> i & 1u ? -d : d;
     }
 };
 

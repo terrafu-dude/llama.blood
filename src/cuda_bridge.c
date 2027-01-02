@@ -569,8 +569,11 @@ static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t 
     if (strncmp(s, "embed_", 6) == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
     if (strcmp(s, "rms_norm") == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
     if (strcmp(s, "add_rms_norm") == 0) { *words_mask = 1u << 4; *req_tx = 256; return 1; }
+    if (strcmp(s, "rms_norm_now") == 0) { *words_mask = 1u << 2; *req_tx = 256; return 1; }
+    if (strcmp(s, "sigmoid_mul") == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
+    if (strcmp(s, "logit_softcap") == 0) { *words_mask = 1u << 1; *req_tx = 256; return 1; }
     if (strncmp(s, "rope_q", 6) == 0) { *words_mask = 1u << 4; *req_tx = 64; return 1; }
-    if (strncmp(s, "kv_store", 8) == 0) { *words_mask = 1u << 7; *req_tx = 64; return 1; }
+    if (strncmp(s, "kv_store", 8) == 0) { *words_mask = (1u << 7) | (1u << 8); *req_tx = 64; return 1; }
     if (strcmp(s, "swiglu") == 0 || strcmp(s, "add") == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
     if (strcmp(s, "argmax") == 0) { *words_mask = 1u << 2; *req_tx = 1024; return 1; }
     if (strncmp(s, "attn_prefix_", 12) == 0) { *words_mask = 1u << 5; *req_tx = consts[3]; return consts[3] > 0; }

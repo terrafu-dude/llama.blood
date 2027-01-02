@@ -17,6 +17,7 @@ src/kernels/cuda/kernels.fatbin
 src/kernels/cuda/kernels_fatbin.h
 src/kernels/hip/kernels.hsaco
 src/kernels/hip/kernels_fatbin.h
+src/kernels/vulkan/kernels_spv.h
 
 # Large model weights & third-party baseline binaries
 models/

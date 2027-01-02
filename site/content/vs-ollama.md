@@ -10,7 +10,7 @@ llama.blood is a 2.3 MB engine with its own GPU kernels. Ollama is a 243 MB mode
 | GPU kernels | **Its own Metal and PTX Tensor Core code** | From llama.cpp and MLX |
 | Your existing GGUF | **Pass the path** | Write a Modelfile and run `ollama create` |
 | Background service | **None. It runs while you run it** | The app keeps a server running |
-| CLI without network code | **Yes, 0 network symbols** ([Windows: only `closesocket`](./privacy.html)) | No, the CLI calls the server |
+| CLI without network code | **Yes, 0 network symbols** ([Windows: 4 Winsock helpers](./privacy.html)) | No, the CLI calls the server |
 | Several requests at once | Up to 16 that read one shared prompt together | Set with `OLLAMA_NUM_PARALLEL` |
 | Prompt cache after a restart | GGUF, with `--kv-cache-dir` on macOS and Linux | [MLX models](https://github.com/ollama/ollama/releases/tag/v0.40.22) |
 | NVIDIA on headless Linux | Yes, tested on L4 and H100 | Yes |

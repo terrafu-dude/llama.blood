@@ -172,6 +172,32 @@ template <> struct Weights<Q8_0> {
     }
 };
 
+// A thread holds one run of 32 weights: 8 codes, their ninth bits, 32 signs, and the half scale.
+template <> struct Weights<IQ3_S> {
+    uint32_t q[2], signs, high;
+    __half2 d;
+    __device__ __forceinline__ void load(const uint8_t *row, uint32_t c, uint32_t t) {
+        const uint8_t *b = row + (size_t)(c / 2) * 110;
+        const uint32_t run = 4 * (c & 1) + t;
+        q[0] = load_u32(b + 2 + 8 * run);
+        q[1] = load_u32(b + 6 + 8 * run);
+        high = b[66 + run];
+        signs = load_u32(b + 74 + 4 * run);
+        d = twice(IQ3_S::scale(b, run));
+    }
+    static __device__ __forceinline__ uint32_t at(uint32_t i, uint32_t t) { return 32 * t + 16 * (i & 1) + 4 * (i / 2); }
+    static __device__ __forceinline__ uint32_t spread(uint32_t g) { return g; }
+    __device__ __forceinline__ void pairs(uint32_t i, uint32_t *a, uint32_t *b) const {
+        // Pair i holds group 4 * (i & 1) + i / 2: weights 4g to 4g + 3 of this thread's 32.
+        const uint32_t g = 4 * (i & 1) + i / 2;
+        const uint32_t v = iq3s_grid[(q[g / 4] >> (8 * (g & 3)) & 255u) | (high >> g & 1u) << 8];
+        const uint32_t sg = signs >> (4 * g) & 15u;
+        // The sign of a half is its top bit, so a set sign bit flips bit 15 or bit 31.
+        *a = as_u32(__hmul2(int_pair(v & 0x00FF00FFu, 0.0f), d)) ^ ((sg & 1u) << 15 | (sg & 4u) << 29);
+        *b = as_u32(__hmul2(int_pair(v >> 8 & 0x00FF00FFu, 0.0f), d)) ^ ((sg & 2u) << 14 | (sg & 8u) << 28);
+    }
+};
+
 template <> struct Weights<F16> {
     uint4 w[4];
     __device__ __forceinline__ void load(const uint8_t *row, uint32_t c, uint32_t t) {

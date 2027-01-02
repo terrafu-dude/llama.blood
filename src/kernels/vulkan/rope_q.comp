@@ -1,0 +1,39 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t q_in;
+    uint64_t q_out;
+    uint64_t inv_freq;
+    uint64_t pos;
+    uint n_rows;
+    uint n_heads;
+    uint head_dim;
+    uint head_stride;
+} pc;
+
+void main() {
+    uint half_d = pc.head_dim >> 1;
+    uint x = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    if (x >= pc.n_heads * half_d || row >= pc.n_rows) return;
+    uint h = x / half_d;
+    uint i = x % half_d;
+#if SPLIT
+    uint step = half_d;
+    uint d = i;
+#else
+    uint step = 1u;
+    uint d = 2u * i;
+#endif
+    uint64_t at_bytes = ((uint64_t(row) * uint64_t(pc.n_heads) + uint64_t(h)) * uint64_t(pc.head_dim) + uint64_t(d)) * 4ul;
+    F32Buf qi = F32Buf(pc.q_in + at_bytes);
+    F32BufRW qo = F32BufRW(pc.q_out + at_bytes);
+    float f = F32Buf(pc.inv_freq).d[i];
+    uint p = U32Buf(pc.pos).d[row];
+    vec2 r = rot_pair(qi.d[0], qi.d[step], f, p);
+    qo.d[0] = r.x;
+    qo.d[step] = r.y;
+}

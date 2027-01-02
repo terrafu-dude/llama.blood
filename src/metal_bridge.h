@@ -5,7 +5,7 @@
 // Handles are retained Objective-C pointers stored in uint64_t. Free with bc_release.
 uint64_t bc_last_error(uint8_t *buf, size_t len);
 int32_t  bc_device_open(uint64_t *out_dev, uint64_t *out_queue);
-uint64_t bc_device_info(uint64_t dev, uint32_t what); // 0 max buffer, 1 recommended working set, 2 allocated, 3 Apple9, 5 page size
+uint64_t bc_device_info(uint64_t dev, uint32_t what); // 0 max buffer, 1 recommended working set, 2 allocated, 3 Apple9, 5 page size, 6 Vulkan
 int32_t  bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t *out_buf, uint64_t *out_file_len);
 int32_t  bc_upload_range(uint64_t dst, uint64_t dst_off, const uint8_t *path, size_t path_len, uint64_t file_off, uint64_t len); // file bytes to a buffer
 int32_t  bc_buffer_new(uint64_t dev, uint64_t len, uint64_t *out_buf);

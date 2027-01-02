@@ -1,0 +1,249 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint M_ROWS = 1u;
+layout(constant_id = 2) const uint OUT_TILE = 16u;
+layout(constant_id = 3) const uint T_PER_OUT = 8u;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t w;
+    uint64_t x;
+    uint64_t y;
+    uint n_in;
+    uint n_out;
+    uint n_rows;
+    uint row_bytes;
+} pc;
+
+shared float xs[M_ROWS][256];
+shared float sm_red[OUT_TILE * T_PER_OUT];
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer UVec4Buf { uvec4 d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer UVec2Buf { uvec2 d[]; };
+
+// Zero-barrier, zero-shared-memory, 32-lane coalesced Q4_K GEMV (4 outputs per 32-thread subgroup).
+// Requires gl_SubgroupSize == 32 (enforced by VK_EXT_subgroup_size_control in vulkan_bridge.c).
+#if QTYPE == QT_Q4_K
+void q4k_gemv_r1() {
+    uint sg = gl_SubgroupID;              // 0..3 (4 subgroups in 128-thread workgroup)
+    uint lane = gl_SubgroupInvocationID;  // 0..31 -> 8 weights each (256 weights / superblock)
+    uint o_base = gl_WorkGroupID.x * 16u + sg * 4u;
+    if (o_base >= pc.n_out) return;
+
+    uint j = lane >> 2;                   // 0..7 sub-block within 256-weight superblock
+    uint p = lane & 3u;                   // 0..3 (8-weight slice within 32-weight sub-block)
+    uint shift = 4u * (j & 1u);
+    uint64_t qoff = uint64_t(4u + 8u * (j >> 1) + 2u * p) * 4ul;
+
+    uint64_t rb = uint64_t(pc.row_bytes);
+    uint64_t r0 = pc.w + uint64_t(o_base + 0u) * rb;
+    uint64_t r1 = pc.w + uint64_t(min(o_base + 1u, pc.n_out - 1u)) * rb;
+    uint64_t r2 = pc.w + uint64_t(min(o_base + 2u, pc.n_out - 1u)) * rb;
+    uint64_t r3 = pc.w + uint64_t(min(o_base + 3u, pc.n_out - 1u)) * rb;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    uint n_blk = pc.n_in >> 8;
+
+    for (uint blk = 0u; blk < n_blk; blk++) {
+        uint64_t xaddr = pc.x + uint64_t((blk << 8) + (lane << 3)) * 4ul;
+        vec4 xv0 = Vec4Buf(xaddr).d[0];
+        vec4 xv1 = Vec4Buf(xaddr).d[1];
+        float xsum = (xv0.x + xv0.y) + (xv0.z + xv0.w) + (xv1.x + xv1.y) + (xv1.z + xv1.w);
+        uint64_t boff = uint64_t(blk) * 144ul;
+
+        #define Q4K_ROW(RADDR, ACC) { \
+            uint64_t baddr = (RADDR) + boff; \
+            uvec4 hdr = UVec4Buf(baddr).d[0]; \
+            vec2 d_dm = unpackHalf2x16(hdr.x); \
+            uint ls, lm; \
+            if (j < 4u) { \
+                ls = (hdr.y >> (8u * j)) & 63u; \
+                lm = (hdr.z >> (8u * j)) & 63u; \
+            } else { \
+                uint jj = j - 4u; \
+                uint s_j4 = (hdr.w >> (8u * jj)) & 255u; \
+                ls = (s_j4 & 15u) | (((hdr.y >> (8u * jj + 6u)) & 3u) << 4); \
+                lm = (s_j4 >> 4) | (((hdr.z >> (8u * jj + 6u)) & 3u) << 4); \
+            } \
+            uvec2 cq = (UVec2Buf(baddr + qoff).d[0] >> shift) & uvec2(0x0F0F0F0Fu); \
+            vec4 w0 = vec4(float(cq.x & 255u), float((cq.x >> 8) & 255u), float((cq.x >> 16) & 255u), float((cq.x >> 24) & 255u)); \
+            vec4 w1 = vec4(float(cq.y & 255u), float((cq.y >> 8) & 255u), float((cq.y >> 16) & 255u), float((cq.y >> 24) & 255u)); \
+            float qdot = dot(w0, xv0) + dot(w1, xv1); \
+            (ACC) = fma(d_dm.x * float(ls), qdot, fma(-(d_dm.y * float(lm)), xsum, (ACC))); \
+        }
+        Q4K_ROW(r0, a0)
+        Q4K_ROW(r1, a1)
+        Q4K_ROW(r2, a2)
+        Q4K_ROW(r3, a3)
+        #undef Q4K_ROW
+    }
+
+    a0 = subgroupAdd(a0);
+    a1 = subgroupAdd(a1);
+    a2 = subgroupAdd(a2);
+    a3 = subgroupAdd(a3);
+    if (lane == 0u) {
+        F32BufRW yb = F32BufRW(pc.y + uint64_t(o_base) * 4ul);
+        yb.d[0] = a0;
+        if (o_base + 1u < pc.n_out) yb.d[1] = a1;
+        if (o_base + 2u < pc.n_out) yb.d[2] = a2;
+        if (o_base + 3u < pc.n_out) yb.d[3] = a3;
+    }
+}
+
+// Zero-barrier, zero-shared-memory, zero-spill 32-lane coalesced Q4_K small-batch GEMM
+// for 1..8 rows (2 sequential outputs per 32-thread subgroup = 16 outputs/WG).
+// Keeps register usage identical to q4k_gemv_r1 (only 8 accumulators + 1 decoded weight block live).
+void q4k_gemv_r8() {
+    uint sg = gl_SubgroupID;              // 0..7 (8 subgroups in 256-thread workgroup)
+    uint lane = gl_SubgroupInvocationID;  // 0..31 -> 8 weights each
+    uint o_base = gl_WorkGroupID.x * 16u + sg * 2u;
+    if (o_base >= pc.n_out) return;
+
+    uint j = lane >> 2;
+    uint p = lane & 3u;
+    uint shift = 4u * (j & 1u);
+    uint64_t qoff = uint64_t(4u + 8u * (j >> 1) + 2u * p) * 4ul;
+    uint64_t rb = uint64_t(pc.row_bytes);
+    uint nr = min(pc.n_rows, 8u);
+    uint n_blk = pc.n_in >> 8;
+    uint64_t x_stride = uint64_t(pc.n_in) * 4ul;
+    uint64_t y_stride = uint64_t(pc.n_out) * 4ul;
+
+    for (uint rr = 0u; rr < 2u; rr++) {
+        uint out_row = o_base + rr;
+        if (out_row >= pc.n_out) break;
+        uint64_t raddr = pc.w + uint64_t(out_row) * rb;
+
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+        for (uint blk = 0u; blk < n_blk; blk++) {
+            uint64_t baddr = raddr + uint64_t(blk) * 144ul;
+            uvec4 hdr = UVec4Buf(baddr).d[0];
+            vec2 d_dm = unpackHalf2x16(hdr.x);
+            uint ls, lm;
+            if (j < 4u) {
+                ls = (hdr.y >> (8u * j)) & 63u;
+                lm = (hdr.z >> (8u * j)) & 63u;
+            } else {
+                uint jj = j - 4u;
+                uint s_j4 = (hdr.w >> (8u * jj)) & 255u;
+                ls = (s_j4 & 15u) | (((hdr.y >> (8u * jj + 6u)) & 3u) << 4);
+                lm = (s_j4 >> 4) | (((hdr.z >> (8u * jj + 6u)) & 3u) << 4);
+            }
+            float ds = d_dm.x * float(ls);
+            float dm = -(d_dm.y * float(lm));
+            uvec2 cq = (UVec2Buf(baddr + qoff).d[0] >> shift) & uvec2(0x0F0F0F0Fu);
+            vec4 w0 = vec4(float(cq.x & 255u), float((cq.x >> 8) & 255u), float((cq.x >> 16) & 255u), float((cq.x >> 24) & 255u));
+            vec4 w1 = vec4(float(cq.y & 255u), float((cq.y >> 8) & 255u), float((cq.y >> 16) & 255u), float((cq.y >> 24) & 255u));
+
+            uint64_t xbase = pc.x + uint64_t((blk << 8) + (lane << 3)) * 4ul;
+
+            #define ACC_R(IDX, A) \
+                if (nr > (IDX)) { \
+                    uint64_t xaddr = xbase + uint64_t(IDX) * x_stride; \
+                    vec4 xv0 = Vec4Buf(xaddr).d[0]; \
+                    vec4 xv1 = Vec4Buf(xaddr).d[1]; \
+                    float xsum = (xv0.x + xv0.y) + (xv0.z + xv0.w) + (xv1.x + xv1.y) + (xv1.z + xv1.w); \
+                    (A) = fma(ds, dot(w0, xv0) + dot(w1, xv1), fma(dm, xsum, (A))); \
+                }
+            ACC_R(0u, a0)
+            ACC_R(1u, a1)
+            ACC_R(2u, a2)
+            ACC_R(3u, a3)
+            ACC_R(4u, a4)
+            ACC_R(5u, a5)
+            ACC_R(6u, a6)
+            ACC_R(7u, a7)
+            #undef ACC_R
+        }
+
+        #define STORE_R(IDX, A) \
+            if (nr > (IDX)) { \
+                float s = subgroupAdd(A); \
+                if (lane == 0u) { \
+                    F32BufRW(pc.y + uint64_t(IDX) * y_stride + uint64_t(out_row) * 4ul).d[0] = s; \
+                } \
+            }
+        STORE_R(0u, a0)
+        STORE_R(1u, a1)
+        STORE_R(2u, a2)
+        STORE_R(3u, a3)
+        STORE_R(4u, a4)
+        STORE_R(5u, a5)
+        STORE_R(6u, a6)
+        STORE_R(7u, a7)
+        #undef STORE_R
+    }
+}
+#endif
+
+void main() {
+#if QTYPE == QT_Q4_K
+    if (M_ROWS == 1u && gl_SubgroupSize == 32u) {
+        q4k_gemv_r1();
+        return;
+    }
+    if (M_ROWS == 8u && gl_SubgroupSize == 32u) {
+        q4k_gemv_r8();
+        return;
+    }
+#endif
+    uint tid = gl_LocalInvocationID.x;
+    uint threads = gl_WorkGroupSize.x;
+    uint out_local = tid / T_PER_OUT;
+    uint lane = tid % T_PER_OUT;
+    uint col = gl_WorkGroupID.x * OUT_TILE + out_local;
+    uint64_t row_addr = pc.w + uint64_t(col) * uint64_t(pc.row_bytes);
+
+    uint nr = min(pc.n_rows, M_ROWS);
+    float acc[M_ROWS];
+    for (uint r = 0u; r < M_ROWS; r++) acc[r] = 0.0;
+
+    for (uint k0 = 0u; k0 < pc.n_in; k0 += 256u) {
+        uint total_x = nr * 256u;
+        for (uint e = tid; e < total_x; e += threads) {
+            uint r = e >> 8;
+            uint c = e & 255u;
+            xs[r][c] = F32Buf(pc.x + (uint64_t(r) * uint64_t(pc.n_in) + uint64_t(k0 + c)) * 4ul).d[0];
+        }
+        barrier();
+
+        if (col < pc.n_out) {
+            for (uint u = lane; u < 32u; u += T_PER_OUT) {
+                uint k_sub = k0 + ((u >> 2) << 5);
+                uint part = u & 3u;
+                float wv[8];
+                decode8_q(row_addr, k_sub, part, wv);
+                uint xb = u << 3;
+                for (uint r = 0u; r < nr; r++) {
+                    float a = acc[r];
+                    a = fma(wv[0], xs[r][xb + 0u], a);
+                    a = fma(wv[1], xs[r][xb + 1u], a);
+                    a = fma(wv[2], xs[r][xb + 2u], a);
+                    a = fma(wv[3], xs[r][xb + 3u], a);
+                    a = fma(wv[4], xs[r][xb + 4u], a);
+                    a = fma(wv[5], xs[r][xb + 5u], a);
+                    a = fma(wv[6], xs[r][xb + 6u], a);
+                    a = fma(wv[7], xs[r][xb + 7u], a);
+                    acc[r] = a;
+                }
+            }
+        }
+        barrier();
+    }
+
+    for (uint r = 0u; r < nr; r++) {
+        sm_red[out_local * T_PER_OUT + lane] = acc[r];
+        barrier();
+        if (lane == 0u && col < pc.n_out) {
+            float s = 0.0;
+            uint base = out_local * T_PER_OUT;
+            for (uint i = 0u; i < T_PER_OUT; i++) s += sm_red[base + i];
+            F32BufRW(pc.y + (uint64_t(r) * uint64_t(pc.n_out) + uint64_t(col)) * 4ul).d[0] = s;
+        }
+        barrier();
+    }
+}

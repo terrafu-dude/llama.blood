@@ -166,7 +166,7 @@ def kv_store_split(n):
         ref[1][:, pos] = x.astype("<f2").view("<u2").transpose(1, 0, 2)
     got = run_dir(["./gate1_run", "kernel", "kv_store_split"], [n, H, G, D, CACHE * D, 2 * layer, 4 * layer],
                   {"k.bin": k, "v.bin": v, "kc.bin": caches[0], "vc.bin": caches[1], "inv_freq.bin": INV_FREQ,
-                   "pos.bin": pos, "row_base.bin": (pos * D).astype("<u4")}, {"kc_out.bin": "<u2", "vc_out.bin": "<u2"})
+                   "pos.bin": pos, "row_base.bin": pos}, {"kc_out.bin": "<u2", "vc_out.bin": "<u2"})
     for name, a, ref in zip("KV", got, want):
         if a.size != ref.size:
             raise ValueError(f"{name} has {a.size} halves, want {ref.size}")

@@ -1,0 +1,32 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t tokens;
+    uint64_t w;
+    uint64_t out_buf;
+    uint n_in;
+    uint n_rows;
+    uint row_bytes;
+} pc;
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    if (j >= pc.n_in || row >= pc.n_rows) return;
+    uint tok = U32Buf(pc.tokens).d[row];
+    uint64_t row_addr = pc.w + uint64_t(tok) * uint64_t(pc.row_bytes);
+    float val;
+#if QTYPE == QT_F16
+    val = load_half_at(row_addr + 2ul * uint64_t(j));
+#elif QTYPE == QT_BF16
+    val = uintBitsToFloat(uint(U16Buf(row_addr + 2ul * uint64_t(j)).d[0]) << 16);
+#else
+    float v[8];
+    decode8_q(row_addr, (j >> 5) << 5, (j & 31u) >> 3, v);
+    val = v[j & 7u];
+#endif
+    F32BufRW(pc.out_buf + (uint64_t(row) * uint64_t(pc.n_in) + uint64_t(j)) * 4ul).d[0] = val;
+}

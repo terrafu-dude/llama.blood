@@ -1,0 +1,82 @@
+#version 450
+#include "common.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer U32BufRW { uint d[]; };
+
+// Single-pass exact per-row Top-K (K <= 16) over `n_vocab` floats.
+// Each of 256 threads scans the vocab ONCE into a sorted local top-K register heap,
+// then 16 SLM tree reductions extract the exact global top-K (16x less DRAM traffic).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t logits;
+    uint64_t out_ids;
+    uint64_t out_vals;
+    uint n_rows;
+    uint n_vocab;
+    uint top_k;
+} pc;
+
+shared float sm_v[256];
+shared uint sm_i[256];
+shared uint sm_t[256];
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= pc.n_rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint k_lim = min(pc.top_k, 16u);
+    uint64_t row = pc.logits + uint64_t(r) * uint64_t(pc.n_vocab) * 4ul;
+
+    float tv[16];
+    uint ti[16];
+    for (uint k = 0u; k < 16u; k++) {
+        tv[k] = -3.402823466e+38;
+        ti[k] = 0xFFFFFFFFu;
+    }
+
+    F32Buf lb = F32Buf(row);
+    uint last = k_lim - 1u;
+    for (uint j = tid; j < pc.n_vocab; j += 256u) {
+        float v = lb.d[j];
+        if (v > tv[last] || (v == tv[last] && j < ti[last])) {
+            uint pos = last;
+            while (pos > 0u && (v > tv[pos - 1u] || (v == tv[pos - 1u] && j < ti[pos - 1u]))) {
+                tv[pos] = tv[pos - 1u];
+                ti[pos] = ti[pos - 1u];
+                pos--;
+            }
+            tv[pos] = v;
+            ti[pos] = j;
+        }
+    }
+
+    uint cur = 0u;
+    for (uint k = 0u; k < k_lim; k++) {
+        sm_v[tid] = (cur < k_lim) ? tv[cur] : -3.402823466e+38;
+        sm_i[tid] = (cur < k_lim) ? ti[cur] : 0xFFFFFFFFu;
+        sm_t[tid] = tid;
+        barrier();
+
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                float ov = sm_v[tid + s];
+                uint oi = sm_i[tid + s];
+                if (ov > sm_v[tid] || (ov == sm_v[tid] && oi < sm_i[tid])) {
+                    sm_v[tid] = ov;
+                    sm_i[tid] = oi;
+                    sm_t[tid] = sm_t[tid + s];
+                }
+            }
+            barrier();
+        }
+
+        if (tid == 0u) {
+            uint64_t idx = uint64_t(r) * uint64_t(k_lim) + uint64_t(k);
+            U32BufRW(pc.out_ids + idx * 4ul).d[0] = sm_i[0];
+            F32BufRW(pc.out_vals + idx * 4ul).d[0] = sm_v[0];
+        }
+        if (tid == sm_t[0]) cur++;
+        barrier();
+    }
+}

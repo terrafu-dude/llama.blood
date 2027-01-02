@@ -1,0 +1,106 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint C_ROWS = 1u;
+layout(constant_id = 1) const uint C_HEADS = 32u;
+layout(constant_id = 2) const uint C_KV_HEADS = 2u;
+layout(constant_id = 3) const uint C_HEAD_DIM = 128u;
+layout(constant_id = 4) const uint C_CHUNK = 512u;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t q;
+    uint64_t k;
+    uint64_t v;
+    uint64_t part_o;
+    uint64_t part_ms;
+    uint prefix_len;
+    uint prefix_cap;
+    uint tail_cap;
+    uint agent_stride;
+    uint n_prefix_parts;
+    uint n_parts;
+    uint scale_bits;
+    uint pos0;
+    uint swa_window;
+    uint64_t tail_len;
+} pc;
+
+shared float sm_dot[8][gl_WorkGroupSize.x];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.x;
+    uint a = gl_WorkGroupID.y;
+    uint R = C_HEADS / C_KV_HEADS;
+    uint n = U32Buf(pc.tail_len).d[a];
+    float scale = uintBitsToFloat(pc.scale_bits);
+    bool active_d = (tid < C_HEAD_DIM);
+
+    uint64_t kv_base = (uint64_t(a) * uint64_t(pc.agent_stride) + uint64_t(g) * uint64_t(pc.tail_cap) * uint64_t(C_HEAD_DIM)) * 2ul;
+    uint64_t k_head = pc.k + kv_base;
+    uint64_t v_head = pc.v + kv_base;
+
+    uint64_t out_base = (uint64_t(pc.n_prefix_parts) * uint64_t(C_ROWS) + uint64_t(a)) * uint64_t(C_HEADS);
+
+    // The private tail includes this query and is contiguous in position order.
+    uint t_start = pc.swa_window > 0u && n > pc.swa_window ? n - pc.swa_window : 0u;
+
+    for (uint r0 = 0u; r0 < R; r0 += 8u) {
+        uint cnt = min(8u, R - r0);
+        float qr[8];
+        float o[8];
+        float m[8];
+        float z[8];
+        for (uint j = 0u; j < 8u; j++) {
+            o[j] = 0.0;
+            m[j] = -3.402823466e+38;
+            z[j] = 0.0;
+            if (j < cnt && active_d) {
+                uint h = g * R + r0 + j;
+                qr[j] = F32Buf(pc.q + ((uint64_t(a) * uint64_t(C_HEADS) + uint64_t(h)) * uint64_t(C_HEAD_DIM) + uint64_t(tid)) * 4ul).d[0];
+            } else {
+                qr[j] = 0.0;
+            }
+        }
+
+        for (uint t = t_start; t < n; t++) {
+            float kt = 0.0;
+            float vt = 0.0;
+            if (active_d) {
+                uint64_t kv_bytes = (uint64_t(t) * uint64_t(C_HEAD_DIM) + uint64_t(tid)) * 2ul;
+                kt = float(F16Buf(k_head + kv_bytes).d[0]);
+                vt = float(F16Buf(v_head + kv_bytes).d[0]);
+            }
+            for (uint j = 0u; j < cnt; j++) {
+                float s = subgroupAdd(qr[j] * kt);
+                if (subgroupElect()) sm_dot[j][gl_SubgroupID] = s;
+            }
+            barrier();
+
+            for (uint j = 0u; j < cnt; j++) {
+                float dot_val = 0.0;
+                for (uint sg = 0u; sg < gl_NumSubgroups; sg++) dot_val += sm_dot[j][sg];
+                float score = dot_val * scale;
+                float nm = max(m[j], score);
+                float alpha = (z[j] > 0.0) ? exp(m[j] - nm) : 0.0;
+                float w = exp(score - nm);
+                o[j] = fma(w, vt, o[j] * alpha);
+                z[j] = z[j] * alpha + w;
+                m[j] = nm;
+            }
+            barrier();
+        }
+
+        for (uint j = 0u; j < cnt; j++) {
+            uint h = g * R + r0 + j;
+            uint64_t out_row = out_base + uint64_t(h);
+            if (active_d) {
+                F32BufRW(pc.part_o + (out_row * uint64_t(C_HEAD_DIM) + uint64_t(tid)) * 4ul).d[0] = o[j];
+            }
+            if (tid == 0u) {
+                Vec2BufW(pc.part_ms + out_row * 8ul).d[0] = vec2(m[j], z[j]);
+            }
+        }
+    }
+}

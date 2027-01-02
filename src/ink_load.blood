@@ -44,8 +44,16 @@ priv fn read_part(path: str, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fa
     }
 }
 
+/// The size of the file at `path`, or of the file that a symbolic link at `path` leads to.
 priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { GpuError } {
-    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => fail bad("cannot open $path") }
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let r = try std.sys.Fs.stat_fd(fd)
+        std.sys.Fs.close_quiet(move fd)
+        r?.len
+    } catch {
+        std.sys.IoError { .. } => fail bad("cannot open $path"),
+    }
 }
 
 /// Parses the JSON header `text` of a safetensors file with `data` bytes after it. Every tensor must have a known type and the
@@ -65,7 +73,7 @@ priv fn parse_tensors(text: [u8], data: u64) -> Map<str, StTensor> fails { GpuEr
             let dims = f.value.field("shape")?
             while dims.next_elem()? is .Some(x) {
                 let d = x.as_u64()?
-                if d == 0 || d > 1_000_000_000 || n > 1_000_000_000_000 { fail bad("tensor $name has a bad shape") }
+                if d == 0 || d > 1_000_000_000 || d > 1_000_000_000_000 / n { fail bad("tensor $name has a bad shape") }
                 n *= d
                 shape.push(d)
             }
@@ -75,7 +83,7 @@ priv fn parse_tensors(text: [u8], data: u64) -> Map<str, StTensor> fails { GpuEr
             let dtype = f.value.field("dtype")?.as_str()?
             let size = dtype_bytes(dtype)
             if size == 0 { fail bad("tensor $name has the unknown type $dtype") }
-            if ends.len() != 2 || ends[0] > ends[1] || ends[1] > data || ends[1] - ends[0] != n * size { fail bad("tensor $name has bad data offsets") }
+            if ends.len() != 2 || ends[0] > ends[1] || ends[1] > data || n > std.u64.MAX / size || ends[1] - ends[0] != n * size { fail bad("tensor $name has bad data offsets") }
             if out.contains(name) { fail bad("tensor $name is listed twice") }
             spans.push((ends[0], ends[1]))
             out.insert(name, StTensor { dtype, shape, off: ends[0], len: ends[1] - ends[0], used: false })
@@ -308,6 +316,7 @@ pub fn ink_info(dir: str) -> str needs { std.sys.Fs } fails { GpuError } {
 /// matrix with the bytes of the file.
 pub fn InkModel.open(g: Gpu, dir: str, drafter: str, check: bool) -> InkModel needs { GpuSys, std.sys.Fs } fails { GpuError } {
     if std.os.target() is .Windows { fail bad("Inkling 2 models are not supported on Windows yet") }
+    if g.is_vulkan() { fail GpuError { message: "Inkling 2 models need an NVIDIA GPU (CUDA backend)" } }
     let t0 = std.perf.now_ns()
     let w = InkWeights.new()
     let s = InkScratch.new()

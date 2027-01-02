@@ -20,14 +20,22 @@ pub enum ToolStyle {
     Tagged
     /// The whole reply is `{"name":..., "parameters":...}`.
     Bare
+    /// Recipient-routed reasoning, text and ATEM tool messages.
+    Glimmer
 }
 
 priv const OPEN: str = "<tool_call>"
 priv const CLOSE: str = "</tool_call>"
 priv const PYTHON_TAG: str = "<|python_tag|>"
+priv const GL_MSG: str = "<|message|>"
+priv const GL_EOM: str = "<|eom|>"
+priv const GL_START: str = "<|start|>"
 
 @derive(Copy, Eq)
 priv enum BareState { Undecided, Held, Plain }
+
+@derive(Copy, Eq)
+priv enum GlimmerState { Header, SelfBody, UserBody, ToolBody }
 
 /// Turns raw model text into events. Text that may be the start of a stop string or of a tool
 /// call is held back until the next token decides.
@@ -40,13 +48,22 @@ pub struct Filter {
     priv style: ToolStyle
     /// Tool names of the request, for `Bare` replies.
     priv names: Vec<str>
+    /// Parameters declared as strings, for ATEM replies.
+    priv str_params: Vec<StringParam>
     priv buf: str
     priv in_call: bool
     priv bare: BareState
+    priv gl_state: GlimmerState
+    priv gl_recip: str
 }
 
 pub fn Filter.new(move stops: Vec<str>, style: ToolStyle, move names: Vec<str>) -> Filter {
-    Filter { hit: .None, calls: 0, stops: move stops, held: "", style: style, names: move names, buf: "", in_call: false, bare: BareState.Undecided }
+    Filter { hit: .None, calls: 0, stops: move stops, held: "", style: style, names: move names, str_params: [], buf: "", in_call: false, bare: BareState.Undecided, gl_state: GlimmerState.Header, gl_recip: "" }
+}
+
+/// Sets the parameters whose tool schemas declare them as strings.
+pub fn Filter.set_string_params(mut f: Filter, move params: Vec<StringParam>) {
+    f.str_params = move params
 }
 
 /// Length of the longest end of `s` that starts `mark` without completing it.
@@ -67,6 +84,163 @@ priv fn partial(s: str, mark: str) -> u64 {
 }
 
 priv fn push_text(mut out: Vec<Ev>, s: str) { if !s.is_empty() { out.push(Ev.Text(s.clone())) } }
+
+priv fn push_think(mut out: Vec<Ev>, s: str) { if !s.is_empty() { out.push(Ev.Think(s.clone())) } }
+
+priv fn unescape_attr(s: str) -> str {
+    s.replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+priv fn parse_attr_name(tag: str, fallback: str) -> str {
+    if (try tag.find("name=\"")) is .Ok(ni) {
+        let ns = ni + 6
+        if (try tag.find_from("\"", ns)) is .Ok(ne) {
+            return unescape_attr(tag[ns..ne].clone())
+        }
+    }
+    fallback.clone()
+}
+
+priv fn is_string_param(params: [StringParam], tool: str, name: str) -> bool {
+    for p in params {
+        if p.tool == tool && p.name == name { return true }
+    }
+    false
+}
+
+priv fn atem_param_json(pval: str, as_string: bool) -> str {
+    // ATEM writes strings unquoted, so a declared string keeps its raw text even when it looks like JSON.
+    if as_string { return std.json.encode<str>(pval) }
+    let trimmed = pval.trim()
+    // ATEM writes scalars unquoted and arrays/objects as JSON; ordinary text keeps its spaces.
+    if (try std.json.Value.parse(trimmed)) is .Ok(v) {
+        if v.as_str() is .None { return v.encode() }
+    }
+    std.json.encode<str>(pval)
+}
+
+priv fn parse_atem_params(body: str, tool: str, str_params: [StringParam]) -> str {
+    let args: str = "{"
+    let first = true
+    let p: u64 = 0
+    while true {
+        let ps = body.find_from("<atem:parameter", p) ?? std.u64.MAX
+        if ps == std.u64.MAX { break }
+        let pgt = body.find_from(">", ps) ?? std.u64.MAX
+        if pgt == std.u64.MAX { break }
+        let pend = body.find_from("</atem:parameter>", pgt + 1) ?? std.u64.MAX
+        if pend == std.u64.MAX { break }
+        let pname = parse_attr_name(body[ps..pgt].clone(), "")
+        if !pname.is_empty() {
+            if !first { args.push(",") }
+            first = false
+            args.push("${std.json.encode<str>(pname)}:${atem_param_json(body[pgt + 1..pend].clone(), is_string_param(str_params, tool, pname))}")
+        }
+        p = pend + "</atem:parameter>".len()
+    }
+    args.push("}")
+    args
+}
+
+/// Parses `<atem:function_calls><atem:invoke name="...">...</atem:invoke></atem:function_calls>` into tool call events.
+priv fn parse_atem_calls(text: str, fallback_name: str, names: Vec<str>, str_params: [StringParam]) -> Vec<Ev> {
+    let out: Vec<Ev> = []
+    let pos: u64 = 0
+    while true {
+        let inv = text.find_from("<atem:invoke", pos) ?? std.u64.MAX
+        if inv == std.u64.MAX { break }
+        let gt = text.find_from(">", inv) ?? std.u64.MAX
+        if gt == std.u64.MAX { break }
+        let end_inv = text.find_from("</atem:invoke>", gt + 1) ?? std.u64.MAX
+        if end_inv == std.u64.MAX { break }
+        let name = parse_attr_name(text[inv..gt], fallback_name)
+        let args = parse_atem_params(text[gt + 1..end_inv].clone(), name, str_params)
+        if names.contains(name) { out.push(Ev.Call { name: name, args: args }) }
+        pos = end_inv + "</atem:invoke>".len()
+    }
+    out
+}
+
+priv fn glimmer_recipient(hdr: str) -> str {
+    let i = hdr.find("to=") ?? std.u64.MAX
+    if i == std.u64.MAX { return "user" }
+    hdr[i + 3..hdr.len()].trim()
+}
+
+priv fn Filter.emit_glimmer_tool(mut f: Filter, body: str, mut out: Vec<Ev>) {
+    let calls = parse_atem_calls(body, f.gl_recip, f.names, f.str_params)
+    f.calls += calls.len()
+    for c in move calls { out.push(move c) }
+}
+
+priv fn Filter.glimmer_header(mut f: Filter, mut out: Vec<Ev>, eof: bool) -> bool {
+    let i = f.buf.find(GL_MSG) ?? std.u64.MAX
+    if i == std.u64.MAX {
+        if eof && !f.buf.trim().is_empty() { push_text(mut out, std.mem.take(mut f.buf)) }
+        return false
+    }
+    let hdr = f.buf[0..i].clone()
+    f.buf = f.buf[i + GL_MSG.len()..f.buf.len()].clone()
+    let recip = glimmer_recipient(hdr)
+    f.gl_recip = recip.clone()
+    f.gl_state = if recip == "self" {
+        GlimmerState.SelfBody
+    } else if recip == "user" || recip == "commentary" {
+        GlimmerState.UserBody
+    } else {
+        GlimmerState.ToolBody
+    }
+    true
+}
+
+priv fn Filter.glimmer_emit(mut f: Filter, body: str, mut out: Vec<Ev>) {
+    match f.gl_state {
+        .SelfBody => push_think(mut out, body)
+        .UserBody => push_text(mut out, body)
+        .ToolBody => f.emit_glimmer_tool(body, mut out)
+        .Header => {}
+    }
+}
+
+priv fn Filter.glimmer_body(mut f: Filter, mut out: Vec<Ev>, eof: bool) -> bool {
+    let eom = f.buf.find(GL_EOM) ?? std.u64.MAX
+    let st = f.buf.find(GL_START) ?? std.u64.MAX
+    let hit = std.num.min(eom, st)
+    if hit != std.u64.MAX {
+        let chunk = f.buf[0..hit].clone()
+        f.glimmer_emit(chunk, mut out)
+        let skip = if hit == eom { GL_EOM.len() } else { GL_START.len() }
+        f.buf = f.buf[hit + skip..f.buf.len()].clone()
+        f.gl_state = GlimmerState.Header
+        return true
+    }
+    if eof {
+        let rest = std.mem.take(mut f.buf)
+        f.glimmer_emit(rest, mut out)
+        return false
+    }
+    // A tool call needs its full ATEM body before producing an event.
+    if f.gl_state == GlimmerState.ToolBody { return false }
+    let keep = std.num.max(partial(f.buf, GL_EOM), partial(f.buf, GL_START))
+    let cut = f.buf.len() - keep
+    if cut > 0 {
+        let chunk = f.buf[0..cut].clone()
+        f.buf = f.buf[cut..f.buf.len()].clone()
+        f.glimmer_emit(chunk, mut out)
+    }
+    false
+}
+
+priv fn Filter.glimmer(mut f: Filter, mut out: Vec<Ev>, eof: bool) {
+    while true {
+        let more = if f.gl_state == GlimmerState.Header {
+            f.glimmer_header(mut out, eof)
+        } else {
+            f.glimmer_body(mut out, eof)
+        }
+        if !more { return }
+    }
+}
 
 /// Adds model text and returns what can go to the client. Does nothing after a stop string.
 pub fn Filter.push(mut f: Filter, text: str) -> Vec<Ev> {
@@ -102,6 +276,10 @@ pub fn Filter.finish(mut f: Filter) -> Vec<Ev> {
     let out: Vec<Ev> = []
     let rest = std.mem.take(mut f.held)
     f.tools(rest, mut out)
+    if f.style == ToolStyle.Glimmer {
+        f.glimmer(mut out, true)
+        return out
+    }
     let buf = std.mem.take(mut f.buf)
     if f.in_call {
         // The model stopped inside a call. A whole JSON object is still a call.
@@ -129,6 +307,10 @@ pub fn Filter.finish(mut f: Filter) -> Vec<Ev> {
 
 priv fn Filter.tools(mut f: Filter, text: str, mut out: Vec<Ev>) {
     match f.style {
+        .Glimmer => {
+            f.buf.push(text)
+            f.glimmer(mut out, false)
+        }
         .Off => push_text(mut out, text)
         .Tagged => {
             f.buf.push(text)
@@ -210,51 +392,6 @@ pub fn parse_bare(text: str, names: Vec<str>) -> Vec<Ev> {
         out.push(c)
     }
     out
-}
-
-/// `v` as Python's `json.dumps` writes it, which is what chat templates use: on one line when
-/// `indent` is 0, else indented by `indent` spaces per level.
-pub fn json_text(v: std.json.Value, indent: u64) -> str {
-    let out: str = ""
-    put_json(v, indent, 0, mut out)
-    out
-}
-
-priv fn put_line(indent: u64, depth: u64, mut out: str) {
-    if indent == 0 { return }
-    out.push("\n")
-    for _i in 0u64..indent * depth { out.push(" ") }
-}
-
-priv fn put_json(v: std.json.Value, indent: u64, depth: u64, mut out: str) {
-    let sep: str = if indent == 0 { ", " } else { "," }
-    match v {
-        .List { items } => {
-            if items.len() == 0 { out.push("[]"); return }
-            out.push("[")
-            for i in 0u64..items.len() {
-                if i > 0 { out.push(sep) }
-                put_line(indent, depth + 1, mut out)
-                put_json(items[i], indent, depth + 1, mut out)
-            }
-            put_line(indent, depth, mut out)
-            out.push("]")
-        }
-        .Object { keys, values } => {
-            if keys.len() == 0 { out.push("{}"); return }
-            out.push("{")
-            for i in 0u64..keys.len() {
-                if i > 0 { out.push(sep) }
-                put_line(indent, depth + 1, mut out)
-                out.push(std.json.encode<str>(keys[i]))
-                out.push(": ")
-                put_json(values[i], indent, depth + 1, mut out)
-            }
-            put_line(indent, depth, mut out)
-            out.push("}")
-        }
-        _ => out.push(v.encode())
-    }
 }
 
 /// `v` without spaces, as the template of Inkling 2 prints it: an object with its keys in order, and with `deep` also all objects

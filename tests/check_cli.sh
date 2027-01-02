@@ -36,4 +36,9 @@ for n in 131072 4294967295; do
   check 1 err "more than the context limit of 131072" ./blood_cpp generate "$model" --prompt hi -n "$n"
   check 1 err "more than the context limit of 131072" ./blood_cpp agents "$model" --prefix "$tmp/prefix.txt" --suffixes "$tmp/suffixes.json" -n "$n"
 done
+# A model directory is an Inkling 2 model: without --inkling it must reach DIR/tokenizer.json, not the GGUF loader.
+mkdir "$tmp/inkdir"
+check 1 err "is a directory with no tokenizer.json" ./blood_cpp tokenize "$tmp/inkdir" "$tmp/prefix.txt"
+printf '{}' >"$tmp/inkdir/tokenizer.json"
+check 1 err "$tmp/inkdir/tokenizer.json is not a tokenizer.json" ./blood_cpp tokenize "$tmp/inkdir" "$tmp/prefix.txt"
 if [ "$bad" -eq 0 ]; then echo PASS; else echo FAIL; exit 1; fi

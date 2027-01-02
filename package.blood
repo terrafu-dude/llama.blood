@@ -1,0 +1,5 @@
+/// The workspace's default CLI program (`blood_cpp`, built from `src/`).
+Package {
+    name: "bcpp"
+    entry: "bcpp.main"
+}
