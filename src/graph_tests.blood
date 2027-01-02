@@ -182,3 +182,38 @@ test "Graph.open rejects tail KV caches that exceed u32 element indexing" {
         assert e.contains("u32 element index limit")
     }
 }
+
+test "graph replay: a repeated decode commit is byte-identical to the direct launch" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let ids = france()
+        // The bridge launches a list directly the first time and remembers it; the next
+        // commit of the same list builds a HIP graph and replays it. Repeating the same
+        // decode step must give byte-identical logits — on gfx1151 a graph replay can
+        // otherwise return garbage without errors (audit §3a, §7 item 4; T4).
+        let gr = Graph.open(g, m, 5, 8, 1)?
+        gr.prefill(ids[0..5])?
+        let t1 = gr.decode_step([ids[5]], [5u32], [1u32], 1)?
+        let a = gr.logits_row(0)?
+        let t2 = gr.decode_step([ids[5]], [5u32], [1u32], 1)?
+        let b = gr.logits_row(0)?
+        assert t1 == t2 && a.len() == b.len() && all_finite(a) && all_finite(b)
+        assert a == b
+        // A second graph is a second buffer set, hence a second list: one more
+        // direct-vs-graph pair, on the 8-row pipeline with two rows fed.
+        let gr2 = Graph.open(g, m, 2, 8, 2)?
+        gr2.prefill(ids[0..2])?
+        let t3 = gr2.decode_step([ids[5], ids[5]], [5u32, 5u32], [1u32, 1u32], 2)?
+        let c = gr2.logits_row(0)?
+        let t4 = gr2.decode_step([ids[5], ids[5]], [5u32, 5u32], [1u32, 1u32], 2)?
+        let d = gr2.logits_row(0)?
+        assert t3 == t4 && c.len() == d.len() && all_finite(c) && all_finite(d)
+        assert c == d
+        // Sustained replay: further steps of the same list keep taking the graph path
+        // and stay deterministic run over run.
+        let x = greedy(g, m, ids, 6)?
+        let y = greedy(g, m, ids, 6)?
+        assert x.len() == 6 && x == y
+    }
+}

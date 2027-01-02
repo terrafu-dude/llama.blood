@@ -2,6 +2,7 @@
 .blood/
 build/
 target/
+.worktrees/
 *.o
 *.a
 *.dylib
@@ -14,6 +15,8 @@ llama-blood-server
 llama-blood-server.exe
 src/kernels/cuda/kernels.fatbin
 src/kernels/cuda/kernels_fatbin.h
+src/kernels/hip/kernels.hsaco
+src/kernels/hip/kernels_fatbin.h
 
 # Large model weights & third-party baseline binaries
 models/
@@ -34,3 +37,6 @@ gate0/data/
 gate0/out/
 verify-output/
 tests/fixtures/
+tests/fixtures_ops/
+tests/fixtures_mm/
+.pylibs/

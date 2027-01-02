@@ -19,6 +19,43 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// When this file is compiled together with hip_bridge.c (the unified Linux bridge, docs/
+// amd-strategy.md §2.3 option (i)), the 24 bc_* exports are renamed so both backends can share one
+// symbol surface; hip_bridge.c probes the driver at run time and forwards to these. The rename must
+// match -DBC_CUDA_RENAMED=cb_cuda_ in src/package.blood. The block sits before the header include
+// so the declarations are renamed with it. Alone (macOS tests, Windows), nothing here changes and
+// the names stay as they are.
+#ifdef BC_CUDA_RENAMED
+#define BC_CAT2(a, b) a##b
+#define BC_CAT(a, b) BC_CAT2(a, b)
+#define BC_CUDA_RENAME(name) BC_CAT(BC_CUDA_RENAMED, name)
+#define bc_last_error BC_CUDA_RENAME(bc_last_error)
+#define bc_device_open BC_CUDA_RENAME(bc_device_open)
+#define bc_device_info BC_CUDA_RENAME(bc_device_info)
+#define bc_map_file BC_CUDA_RENAME(bc_map_file)
+#define bc_upload_range BC_CUDA_RENAME(bc_upload_range)
+#define bc_buffer_new BC_CUDA_RENAME(bc_buffer_new)
+#define bc_buffer_write BC_CUDA_RENAME(bc_buffer_write)
+#define bc_buffer_read BC_CUDA_RENAME(bc_buffer_read)
+#define bc_buffer_copy BC_CUDA_RENAME(bc_buffer_copy)
+#define bc_disk_free BC_CUDA_RENAME(bc_disk_free)
+#define bc_library_new BC_CUDA_RENAME(bc_library_new)
+#define bc_pipeline_new BC_CUDA_RENAME(bc_pipeline_new)
+#define bc_pipeline_info BC_CUDA_RENAME(bc_pipeline_info)
+#define bc_residency_new BC_CUDA_RENAME(bc_residency_new)
+#define bc_cb_begin BC_CUDA_RENAME(bc_cb_begin)
+#define bc_enc_pipeline BC_CUDA_RENAME(bc_enc_pipeline)
+#define bc_enc_buffer BC_CUDA_RENAME(bc_enc_buffer)
+#define bc_enc_u32s BC_CUDA_RENAME(bc_enc_u32s)
+#define bc_enc_threadgroup_mem BC_CUDA_RENAME(bc_enc_threadgroup_mem)
+#define bc_enc_dispatch BC_CUDA_RENAME(bc_enc_dispatch)
+#define bc_enc_barrier BC_CUDA_RENAME(bc_enc_barrier)
+#define bc_cb_commit BC_CUDA_RENAME(bc_cb_commit)
+#define bc_cb_wait BC_CUDA_RENAME(bc_cb_wait)
+#define bc_release BC_CUDA_RENAME(bc_release)
+#endif
+
 #include "metal_bridge.h"
 
 #if __has_include("kernels/cuda/kernels_fatbin.h")
